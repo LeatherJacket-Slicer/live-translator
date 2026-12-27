@@ -14,13 +14,14 @@ ENV/
 
 # Testing & tooling
 .pytest_cache/
+pytest-of-*/
 .coverage
 htmlcov/
 .ruff_cache/
 .mypy_cache/
 
 # Local runtime data & models
-models/
+/models/
 *.onnx
 *.tar.bz2
 *.part
