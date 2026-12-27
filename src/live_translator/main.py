@@ -8,7 +8,7 @@ import sys
 
 from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from live_translator.asr.sensevoice import SenseVoiceASR
 from live_translator.asr.vad import SileroVAD
@@ -138,6 +138,20 @@ class AppController(QObject):
         elif action == "toggle_visibility":
             self.toggle_visibility()
 
+    def _save_config_safe(self) -> bool:
+        try:
+            self._store.save(self._config)
+            logger.info("Configuration saved to %s", self._store.path)
+            return True
+        except Exception as exc:
+            logger.exception("Failed to save configuration to %s", self._store.path)
+            QMessageBox.warning(
+                None,
+                "保存配置失败",
+                f"无法写入配置文件：\n{self._store.path}\n\n错误：{exc}",
+            )
+            return False
+
     def _check_models_on_startup(self) -> None:
         mgr = ModelManager(self._config.resolved_model_dir())
         if not mgr.is_ready():
@@ -145,8 +159,9 @@ class AppController(QObject):
             self.open_model_manager()
         else:
             translator = OpenAICompatTranslator(self._config.translator)
-            if not translator.is_configured():
-                self._overlay.show_toast("提示：尚未填写翻译 API Key，点击「设置」配置后即可翻译")
+            err = translator.config_error()
+            if err:
+                self._overlay.show_toast(f"提示：{err}")
 
     def _ensure_models_ready(self) -> bool:
         mgr = ModelManager(self._config.resolved_model_dir())
@@ -276,7 +291,7 @@ class AppController(QObject):
 
         if dlg.exec() == SettingsDialog.DialogCode.Accepted:
             self._config = dlg.result_config()
-            self._store.save(self._config)
+            saved = self._save_config_safe()
             self._overlay.apply_overlay_config(self._config.overlay)
             self._overlay.sync_language_selectors(
                 self._config.asr.source_language,
@@ -298,6 +313,8 @@ class AppController(QObject):
                     self._config,
                     translator=OpenAICompatTranslator(self._config.translator),
                 )
+            if saved:
+                self._overlay.show_toast(f"设置已保存（翻译模型：{self._config.translator.model}）")
 
     def _open_model_manager_from_settings(self, dlg: SettingsDialog) -> None:
         self.open_model_manager()

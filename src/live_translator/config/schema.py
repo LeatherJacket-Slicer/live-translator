@@ -169,7 +169,13 @@ class AppConfig:
     def resolved_model_dir(self) -> Path:
         if self.asr.model_dir.strip():
             return Path(self.asr.model_dir.strip())
-        return default_data_dir() / "models"
+        default_dir = default_data_dir() / "models"
+        if (default_dir / "silero_vad.onnx").is_file():
+            return default_dir
+        cwd_models = Path.cwd() / "models"
+        if (cwd_models / "silero_vad.onnx").is_file():
+            return cwd_models
+        return default_dir
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

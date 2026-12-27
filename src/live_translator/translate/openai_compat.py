@@ -74,12 +74,17 @@ class OpenAICompatTranslator(TranslatorProvider):
         self._transport = transport
         self._client: httpx.AsyncClient | None = None
 
+    def config_error(self) -> str | None:
+        if not self._config.base_url.strip():
+            return "未配置翻译接口 Base URL，请在「设置 → 翻译服务」中填写"
+        if not self._config.model.strip():
+            return "未配置翻译模型名称，请在「设置 → 翻译服务」中填写"
+        if not self._config.api_key.strip() and not is_local_endpoint(self._config.base_url):
+            return "尚未配置翻译 API Key，请在「设置 → 翻译服务」中填写并点击「保存并生效」"
+        return None
+
     def is_configured(self) -> bool:
-        if not self._config.base_url.strip() or not self._config.model.strip():
-            return False
-        if self._config.api_key.strip():
-            return True
-        return is_local_endpoint(self._config.base_url)
+        return self.config_error() is None
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
@@ -140,8 +145,9 @@ class OpenAICompatTranslator(TranslatorProvider):
         target_lang: str,
         context: list[TranslationContextItem],
     ) -> AsyncIterator[str]:
-        if not self.is_configured():
-            raise TranslatorError("尚未配置翻译 API Key，请在「设置 → 翻译服务」中填写")
+        err = self.config_error()
+        if err is not None:
+            raise TranslatorError(err)
 
         url = build_chat_completions_url(self._config.base_url)
         messages = build_translation_messages(

@@ -44,6 +44,13 @@ def test_build_translation_messages_includes_context() -> None:
     assert "Let's push the payload now!" in msgs[1]["content"]
 
 
+def test_config_error_messages_are_specific() -> None:
+    assert "Base URL" in (OpenAICompatTranslator(TranslatorConfig(base_url="", model="m", api_key="k")).config_error() or "")
+    assert "模型名称" in (OpenAICompatTranslator(TranslatorConfig(base_url="https://a/v1", model="", api_key="k")).config_error() or "")
+    assert "API Key" in (OpenAICompatTranslator(TranslatorConfig(base_url="https://a/v1", model="m", api_key="")).config_error() or "")
+    assert OpenAICompatTranslator(TranslatorConfig(base_url="https://a/v1", model="m", api_key="sk-1")).config_error() is None
+
+
 def test_url_builder_and_sse_parser() -> None:
     assert build_chat_completions_url("https://api.deepseek.com/v1/") == (
         "https://api.deepseek.com/v1/chat/completions"

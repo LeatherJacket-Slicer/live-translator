@@ -56,8 +56,24 @@ def test_overlay_and_dialogs_smoke(tmp_path: Path) -> None:
 
     settings_dlg = SettingsDialog(
         cfg,
-        lambda: [AudioDeviceInfo(0, "Speakers [Loopback]", 2, 48000, True, True)],
+        lambda: [
+            AudioDeviceInfo(
+                0,
+                "扬声器 (适用于 MIPI SoundWire® 音频的英特尔® 智音技术) [Loopback]",
+                2,
+                48000,
+                True,
+                True,
+            )
+        ],
     )
+    assert settings_dlg.sizeHint().width() <= 660
+    assert settings_dlg._has_unsaved_changes() is False
+    settings_dlg._edt_api_key.setText("sk-demo-key")
+    assert settings_dlg._has_unsaved_changes() is True
+    settings_dlg._on_save()
+    assert settings_dlg.result_config().translator.api_key == "sk-demo-key"
+
     model_dlg = ModelDownloadDialog(tmp_path / "models")
     tray = SystemTrayController(create_app_icon())
     tray.update_state(is_running=True, click_through=False, visible=True)

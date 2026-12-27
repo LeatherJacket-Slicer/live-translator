@@ -7,6 +7,7 @@ import copy
 from typing import Callable
 
 from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -17,7 +18,9 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
+    QScrollArea,
     QSlider,
     QSpinBox,
     QTabWidget,
@@ -131,30 +134,38 @@ class SettingsDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("设置 — Live Translator")
-        self.resize(560, 490)
+        self.setMinimumSize(580, 520)
+        self.resize(620, 560)
         self.setStyleSheet(_DIALOG_QSS)
 
         self._orig_config = copy.deepcopy(config)
         self._config = copy.deepcopy(config)
         self._list_devices_fn = list_devices_fn
         self._test_worker: _ConnectionTestWorker | None = None
+        self._saving_or_discarding = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 14, 14, 14)
-        layout.setSpacing(12)
+        layout.setSpacing(10)
 
         self._tabs = QTabWidget(self)
-        self._tabs.addTab(self._build_translator_tab(), "翻译服务")
-        self._tabs.addTab(self._build_audio_asr_tab(), "音频与识别")
-        self._tabs.addTab(self._build_overlay_tab(), "悬浮窗外观")
-        self._tabs.addTab(self._build_hotkeys_tab(), "全局快捷键")
-        layout.addWidget(self._tabs)
+        self._tabs.addTab(self._wrap_scroll(self._build_translator_tab()), "翻译服务")
+        self._tabs.addTab(self._wrap_scroll(self._build_audio_asr_tab()), "音频与识别")
+        self._tabs.addTab(self._wrap_scroll(self._build_overlay_tab()), "悬浮窗外观")
+        self._tabs.addTab(self._wrap_scroll(self._build_hotkeys_tab()), "全局快捷键")
+        layout.addWidget(self._tabs, stretch=1)
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel,
             parent=self,
         )
-        buttons.button(QDialogButtonBox.StandardButton.Save).setText("保存并生效")
+        btn_save = buttons.button(QDialogButtonBox.StandardButton.Save)
+        btn_save.setText("保存并生效")
+        btn_save.setStyleSheet(
+            "QPushButton { background: #2563EB; border-color: #3B82F6; color: #FFFFFF; "
+            "font-weight: 600; padding: 7px 18px; } "
+            "QPushButton:hover { background: #1D4ED8; }"
+        )
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
         buttons.accepted.connect(self._on_save)
         buttons.rejected.connect(self._on_cancel)
@@ -162,6 +173,15 @@ class SettingsDialog(QDialog):
 
         self._refresh_devices()
         self._refresh_model_status()
+
+    @staticmethod
+    def _wrap_scroll(content: QWidget) -> QScrollArea:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; } QScrollArea > QWidget > QWidget { background: transparent; }")
+        scroll.setWidget(content)
+        return scroll
 
     # --- Tab 1: Translator ---
 
@@ -243,6 +263,10 @@ class SettingsDialog(QDialog):
 
         dev_row = QHBoxLayout()
         self._cmb_device = QComboBox()
+        self._cmb_device.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self._cmb_device.setMinimumContentsLength(24)
         self._btn_refresh_dev = QPushButton("刷新")
         self._btn_refresh_dev.setFixedWidth(60)
         self._btn_refresh_dev.clicked.connect(self._refresh_devices)
@@ -408,7 +432,10 @@ class SettingsDialog(QDialog):
     def _on_test_finished(self, ok: bool, msg: str) -> None:
         self._btn_test.setEnabled(True)
         self._lbl_test_result.setStyleSheet("color: #4ADE80;" if ok else "color: #F87171;")
-        self._lbl_test_result.setText(msg)
+        if ok:
+            self._lbl_test_result.setText(f"{msg}\n（别忘了点击右下角「保存并生效」）")
+        else:
+            self._lbl_test_result.setText(msg)
 
     def _refresh_devices(self) -> None:
         current = self._config.audio.device_name
@@ -467,28 +494,59 @@ class SettingsDialog(QDialog):
             extra_instruction=self._edt_extra_prompt.text().strip(),
         )
 
+    def _apply_form_to_config(self) -> AppConfig:
+        cfg = copy.deepcopy(self._config)
+        cfg.translator = self._collect_translator_config()
+        cfg.audio.device_name = str(self._cmb_device.currentData() or "")
+        cfg.asr.source_language = str(self._cmb_source_lang.currentData() or "auto")
+        cfg.asr.min_silence_duration = float(self._spn_silence.value())
+        cfg.asr.max_speech_duration = float(self._spn_max_speech.value())
+        cfg.asr.interim_interval_sec = float(self._spn_interim.value())
+        cfg.asr.num_threads = int(self._spn_threads.value())
+
+        cfg.overlay.opacity = self._sld_opacity.value() / 100.0
+        cfg.overlay.font_size = self._sld_font.value()
+        cfg.overlay.max_visible_items = self._spn_visible.value()
+        cfg.overlay.bilingual = self._chk_bilingual.isChecked()
+
+        cfg.hotkeys.toggle_running = self._edt_hk_run.text().strip() or "Ctrl+Alt+P"
+        cfg.hotkeys.toggle_click_through = self._edt_hk_lock.text().strip() or "Ctrl+Alt+L"
+        cfg.hotkeys.toggle_visibility = self._edt_hk_vis.text().strip() or "Ctrl+Alt+H"
+        return cfg
+
+    def _has_unsaved_changes(self) -> bool:
+        return self._apply_form_to_config().to_dict() != self._orig_config.to_dict()
+
     def _on_save(self) -> None:
-        self._config.translator = self._collect_translator_config()
-        self._config.audio.device_name = str(self._cmb_device.currentData() or "")
-        self._config.asr.source_language = str(self._cmb_source_lang.currentData() or "auto")
-        self._config.asr.min_silence_duration = float(self._spn_silence.value())
-        self._config.asr.max_speech_duration = float(self._spn_max_speech.value())
-        self._config.asr.interim_interval_sec = float(self._spn_interim.value())
-        self._config.asr.num_threads = int(self._spn_threads.value())
-
-        self._config.overlay.opacity = self._sld_opacity.value() / 100.0
-        self._config.overlay.font_size = self._sld_font.value()
-        self._config.overlay.max_visible_items = self._spn_visible.value()
-        self._config.overlay.bilingual = self._chk_bilingual.isChecked()
-
-        self._config.hotkeys.toggle_running = self._edt_hk_run.text().strip() or "Ctrl+Alt+P"
-        self._config.hotkeys.toggle_click_through = self._edt_hk_lock.text().strip() or "Ctrl+Alt+L"
-        self._config.hotkeys.toggle_visibility = self._edt_hk_vis.text().strip() or "Ctrl+Alt+H"
+        self._config = self._apply_form_to_config()
+        self._saving_or_discarding = True
         self.accept()
 
     def _on_cancel(self) -> None:
+        self._saving_or_discarding = True
         self.overlay_preview_changed.emit(self._orig_config.overlay)
         self.reject()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if not self._saving_or_discarding and self._has_unsaved_changes():
+            reply = QMessageBox.question(
+                self,
+                "保存设置",
+                "检测到你有尚未保存的配置修改（如 API Key 或模型），是否保存并生效？",
+                QMessageBox.StandardButton.Save
+                | QMessageBox.StandardButton.Discard
+                | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Save,
+            )
+            if reply == QMessageBox.StandardButton.Save:
+                self._on_save()
+                event.accept()
+                return
+            if reply == QMessageBox.StandardButton.Cancel:
+                event.ignore()
+                return
+            self.overlay_preview_changed.emit(self._orig_config.overlay)
+        super().closeEvent(event)
 
     def result_config(self) -> AppConfig:
         return self._config
