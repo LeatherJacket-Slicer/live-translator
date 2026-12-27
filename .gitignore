@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+dist/
+build/
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# Testing & tooling
+.pytest_cache/
+.coverage
+htmlcov/
+.ruff_cache/
+.mypy_cache/
+
+# Local runtime data & models
+models/
+*.onnx
+*.tar.bz2
+*.part
+config.json
+.env
+
+# IDE & OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
