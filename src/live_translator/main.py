@@ -13,7 +13,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 from live_translator.asr.sensevoice import SenseVoiceASR
 from live_translator.asr.vad import SileroVAD
 from live_translator.audio.wasapi_loopback import WasapiLoopbackSource
-from live_translator.config.schema import AppConfig, OverlayConfig
+from live_translator.config.schema import AppConfig, OverlayConfig, default_data_dir
 from live_translator.config.store import ConfigStore
 from live_translator.models.manager import ModelManager
 from live_translator.models.types import PipelineState, UtteranceRecord
@@ -417,11 +417,27 @@ def _notify_existing_instance() -> bool:
     return False
 
 
-def main() -> int:
+def _configure_logging() -> None:
+    handlers: list[logging.Handler] = []
+    if sys.stderr is not None:
+        handlers.append(logging.StreamHandler(sys.stderr))
+    try:
+        log_dir = default_data_dir()
+        log_dir.mkdir(parents=True, exist_ok=True)
+        handlers.append(
+            logging.FileHandler(log_dir / "live_translator.log", encoding="utf-8")
+        )
+    except OSError:
+        pass
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        handlers=handlers or None,
     )
+
+
+def main() -> int:
+    _configure_logging()
 
     app = QApplication(sys.argv)
     app.setApplicationName("Live Translator")

@@ -14,6 +14,12 @@ uv sync
 uv run live-translator
 ```
 
+### 桌面与开始菜单快捷方式（无黑框启动）
+```powershell
+uv run python scripts/create_shortcuts.py
+```
+运行后会在桌面和开始菜单创建 `Live Translator` 快捷方式（基于 `live-translator-gui.exe`，双击无命令行窗口直接启动）。
+
 ## 默认全局快捷键
 - `Ctrl + Alt + P`：开始 / 暂停识别
 - `Ctrl + Alt + L`：锁定 / 解锁鼠标穿透

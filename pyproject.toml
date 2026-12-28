@@ -15,6 +15,9 @@ dependencies = [
 [project.scripts]
 live-translator = "live_translator.main:main"
 
+[project.gui-scripts]
+live-translator-gui = "live_translator.main:main"
+
 [dependency-groups]
 dev = [
     "pytest>=8.3.0",

@@ -172,6 +172,9 @@ class AppConfig:
         default_dir = default_data_dir() / "models"
         if (default_dir / "silero_vad.onnx").is_file():
             return default_dir
+        project_models = Path(__file__).resolve().parents[3] / "models"
+        if (project_models / "silero_vad.onnx").is_file():
+            return project_models
         cwd_models = Path.cwd() / "models"
         if (cwd_models / "silero_vad.onnx").is_file():
             return cwd_models
