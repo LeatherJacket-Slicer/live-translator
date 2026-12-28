@@ -91,9 +91,7 @@ class SenseVoiceASR(ASRProvider):
             raise RuntimeError("未安装 sherpa-onnx，请先运行 `uv sync`。") from exc
 
         logger.info("Loading SenseVoice-Small INT8 (lang=%s, threads=%d)", language, self._num_threads)
-        # Sherpa-onnx uses "" for auto-detect in some versions and "auto" in others;
-        # "" is universally treated as auto-detect by from_sense_voice.
-        sv_lang = "" if language == "auto" else language
+        sv_lang = "auto" if language == "auto" else language
         self._recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
             model=str(self._model_path),
             tokens=str(self._tokens_path),

@@ -2,6 +2,7 @@
 
 from live_translator.config.schema import (
     ASRConfig,
+    ASR_PROVIDERS,
     AppConfig,
     AudioConfig,
     HotkeyConfig,
@@ -11,12 +12,15 @@ from live_translator.config.schema import (
     TRANSLATOR_PRESETS,
     TranslatorConfig,
     TranslatorPreset,
+    WHISPER_DEVICES,
+    WHISPER_MODELS,
     default_data_dir,
 )
 from live_translator.config.store import ConfigStore
 
 __all__ = [
     "ASRConfig",
+    "ASR_PROVIDERS",
     "AppConfig",
     "AudioConfig",
     "ConfigStore",
@@ -27,5 +31,7 @@ __all__ = [
     "TRANSLATOR_PRESETS",
     "TranslatorConfig",
     "TranslatorPreset",
+    "WHISPER_DEVICES",
+    "WHISPER_MODELS",
     "default_data_dir",
 ]

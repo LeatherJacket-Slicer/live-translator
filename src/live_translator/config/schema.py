@@ -14,6 +14,27 @@ SOURCE_LANGUAGES: list[tuple[str, str]] = [
     ("ko", "韩语 (KO)"),
     ("zh", "中文 (ZH)"),
     ("yue", "粤语 (YUE)"),
+    ("fr", "法语 (FR)"),
+    ("de", "德语 (DE)"),
+    ("es", "西班牙语 (ES)"),
+    ("ru", "俄语 (RU)"),
+]
+
+ASR_PROVIDERS: list[tuple[str, str]] = [
+    ("sensevoice", "SenseVoice-Small INT8（CPU 极速轻量，0 显存，适合游戏）"),
+    ("faster_whisper", "Faster-Whisper（多语种高精度，支持 RTX GPU 加速，推荐日/韩/多语种）"),
+]
+
+WHISPER_MODELS: list[tuple[str, str]] = [
+    ("large-v3-turbo", "large-v3-turbo（高精度 + 高速，约 1.6GB，RTX 3060 推荐）"),
+    ("medium", "medium（均衡高精度，约 1.5GB）"),
+    ("small", "small（较轻量，约 500MB）"),
+]
+
+WHISPER_DEVICES: list[tuple[str, str]] = [
+    ("auto", "自动检测（优先 NVIDIA GPU CUDA）"),
+    ("cuda", "仅使用 GPU (CUDA)"),
+    ("cpu", "仅使用 CPU (int8)"),
 ]
 
 TARGET_LANGUAGES: list[tuple[str, str]] = [
@@ -90,12 +111,32 @@ TRANSLATOR_PRESETS: dict[str, TranslatorPreset] = {
 }
 
 
-def default_data_dir() -> Path:
-    """Return the default per-user application data directory."""
+def project_root_dir() -> Path:
+    """Return repository/application root directory when running from a workspace checkout."""
+    return Path(__file__).resolve().parents[3]
+
+
+def legacy_appdata_dir() -> Path:
     appdata = os.environ.get("APPDATA")
     if appdata:
         return Path(appdata) / "LiveTranslator"
     return Path.home() / ".live_translator"
+
+
+def default_data_dir() -> Path:
+    """Return a reliably writable data directory (prefers local project ./data to avoid Windows AppData restrictions)."""
+    root = project_root_dir()
+    if (root / "pyproject.toml").is_file() or (root / "src").is_dir():
+        local_data = root / "data"
+        try:
+            local_data.mkdir(parents=True, exist_ok=True)
+            probe = local_data / ".write_test"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink(missing_ok=True)
+            return local_data
+        except OSError:
+            pass
+    return legacy_appdata_dir()
 
 
 @dataclass
@@ -106,10 +147,13 @@ class AudioConfig:
 
 @dataclass
 class ASRConfig:
-    provider: str = "sensevoice"  # extensible: faster_whisper, cloud
+    provider: str = "sensevoice"  # "sensevoice" | "faster_whisper"
     source_language: str = "auto"
-    model_dir: str = ""  # empty means default_data_dir() / "models"
+    model_dir: str = ""  # empty means auto-detect ./models or data_dir/models
     num_threads: int = 4
+    whisper_model: str = "large-v3-turbo"
+    whisper_device: str = "auto"  # "auto" | "cuda" | "cpu"
+    whisper_mirror: str = "hf_mirror"  # "hf_mirror" | "huggingface"
     vad_threshold: float = 0.5
     min_silence_duration: float = 0.5
     min_speech_duration: float = 0.25
@@ -169,16 +213,19 @@ class AppConfig:
     def resolved_model_dir(self) -> Path:
         if self.asr.model_dir.strip():
             return Path(self.asr.model_dir.strip())
-        default_dir = default_data_dir() / "models"
-        if (default_dir / "silero_vad.onnx").is_file():
-            return default_dir
-        project_models = Path(__file__).resolve().parents[3] / "models"
+        project_models = project_root_dir() / "models"
         if (project_models / "silero_vad.onnx").is_file():
             return project_models
         cwd_models = Path.cwd() / "models"
         if (cwd_models / "silero_vad.onnx").is_file():
             return cwd_models
-        return default_dir
+        default_dir = default_data_dir() / "models"
+        if (default_dir / "silero_vad.onnx").is_file():
+            return default_dir
+        legacy_models = legacy_appdata_dir() / "models"
+        if (legacy_models / "silero_vad.onnx").is_file():
+            return legacy_models
+        return project_models if (project_root_dir() / "pyproject.toml").is_file() else default_dir
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

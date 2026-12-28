@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 
 from PySide6.QtCore import QEvent, QPoint, QRect, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QGuiApplication, QMouseEvent, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QCloseEvent, QColor, QGuiApplication, QMouseEvent, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
@@ -185,6 +185,7 @@ class SubtitleOverlayWindow(QWidget):
     open_history_requested = Signal()
     open_settings_requested = Signal()
     hide_requested = Signal()
+    quit_requested = Signal()
     geometry_changed = Signal(int, int, int, int)
 
     def __init__(self, config: AppConfig, parent: QWidget | None = None) -> None:
@@ -193,6 +194,7 @@ class SubtitleOverlayWindow(QWidget):
         self._overlay_cfg = config.overlay
         self._state: PipelineState = "idle"
         self._click_through = bool(config.overlay.click_through)
+        self._allow_close = False
         self._items: list[_SubtitleItemWidget] = []
         self._items_by_id: dict[int, _SubtitleItemWidget] = {}
 
@@ -295,12 +297,20 @@ class SubtitleOverlayWindow(QWidget):
         self._btn_settings.clicked.connect(self.open_settings_requested.emit)
         tb.addWidget(self._btn_settings)
 
-        self._btn_hide = QPushButton("✕", self._toolbar)
+        self._btn_hide = QPushButton("—", self._toolbar)
         self._btn_hide.setFixedWidth(26)
-        self._btn_hide.setToolTip("隐藏到系统托盘")
+        self._btn_hide.setToolTip("最小化到系统托盘（按 Ctrl+Alt+H 呼出）")
         self._btn_hide.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_hide.clicked.connect(self.hide_requested.emit)
         tb.addWidget(self._btn_hide)
+
+        self._btn_quit = QPushButton("✕", self._toolbar)
+        self._btn_quit.setObjectName("quitButton")
+        self._btn_quit.setFixedWidth(26)
+        self._btn_quit.setToolTip("完全退出程序并释放内存")
+        self._btn_quit.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_quit.clicked.connect(self.quit_requested.emit)
+        tb.addWidget(self._btn_quit)
 
         self._toolbar.setStyleSheet(
             """
@@ -317,6 +327,11 @@ class SubtitleOverlayWindow(QWidget):
             QPushButton:hover {
                 background: rgba(56, 189, 248, 0.28);
                 border-color: rgba(56, 189, 248, 0.55);
+                color: #FFFFFF;
+            }
+            QPushButton#quitButton:hover {
+                background: rgba(239, 68, 68, 0.72);
+                border-color: rgba(248, 113, 113, 0.85);
                 color: #FFFFFF;
             }
             QPushButton:checked {
@@ -433,6 +448,17 @@ class SubtitleOverlayWindow(QWidget):
     def showEvent(self, event: QEvent) -> None:
         super().showEvent(event)
         apply_overlay_styles(int(self.winId()), click_through=self._click_through, no_activate=True)
+
+    def force_close(self) -> None:
+        self._allow_close = True
+        self.close()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if not self._allow_close:
+            event.ignore()
+            self.quit_requested.emit()
+            return
+        super().closeEvent(event)
 
     def set_pipeline_status(self, state: PipelineState, message: str) -> None:
         self._state = state

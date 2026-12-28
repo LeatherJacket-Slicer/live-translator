@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
 )
 
 from live_translator.config.schema import (
+    ASR_PROVIDERS,
     AppConfig,
     HotkeyConfig,
     OverlayConfig,
@@ -36,6 +37,8 @@ from live_translator.config.schema import (
     TARGET_LANGUAGES,
     TRANSLATOR_PRESETS,
     TranslatorConfig,
+    WHISPER_DEVICES,
+    WHISPER_MODELS,
 )
 from live_translator.models.manager import ModelManager
 from live_translator.models.types import AudioDeviceInfo
@@ -173,6 +176,7 @@ class SettingsDialog(QDialog):
 
         self._refresh_devices()
         self._refresh_model_status()
+        self._on_asr_provider_changed()
 
     @staticmethod
     def _wrap_scroll(content: QWidget) -> QScrollArea:
@@ -273,6 +277,39 @@ class SettingsDialog(QDialog):
         dev_row.addWidget(self._cmb_device, stretch=1)
         dev_row.addWidget(self._btn_refresh_dev)
         form.addRow("播放音频设备：", dev_row)
+
+        self._cmb_asr_provider = QComboBox()
+        for code, label in ASR_PROVIDERS:
+            self._cmb_asr_provider.addItem(label, code)
+        self._set_combo_data(self._cmb_asr_provider, self._config.asr.provider)
+        self._cmb_asr_provider.currentIndexChanged.connect(self._on_asr_provider_changed)
+        form.addRow("语音识别引擎：", self._cmb_asr_provider)
+
+        self._cmb_whisper_model = QComboBox()
+        for code, label in WHISPER_MODELS:
+            self._cmb_whisper_model.addItem(label, code)
+        self._set_combo_data(self._cmb_whisper_model, self._config.asr.whisper_model)
+        self._lbl_whisper_model = QLabel("Whisper 模型：")
+        form.addRow(self._lbl_whisper_model, self._cmb_whisper_model)
+
+        self._cmb_whisper_device = QComboBox()
+        for code, label in WHISPER_DEVICES:
+            self._cmb_whisper_device.addItem(label, code)
+        self._set_combo_data(self._cmb_whisper_device, self._config.asr.whisper_device)
+        self._lbl_whisper_device = QLabel("推理设备：")
+        form.addRow(self._lbl_whisper_device, self._cmb_whisper_device)
+
+        self._cmb_whisper_mirror = QComboBox()
+        self._cmb_whisper_mirror.addItem("国内镜像 (hf-mirror.com，推荐)", "hf_mirror")
+        self._cmb_whisper_mirror.addItem("HuggingFace 官方源", "huggingface")
+        self._set_combo_data(self._cmb_whisper_mirror, self._config.asr.whisper_mirror)
+        self._lbl_whisper_mirror = QLabel("Whisper 下载源：")
+        form.addRow(self._lbl_whisper_mirror, self._cmb_whisper_mirror)
+
+        self._lbl_asr_tip = QLabel()
+        self._lbl_asr_tip.setStyleSheet("color: #94A3B8; font-size: 12px;")
+        self._lbl_asr_tip.setWordWrap(True)
+        form.addRow("", self._lbl_asr_tip)
 
         self._cmb_source_lang = QComboBox()
         for code, label in SOURCE_LANGUAGES:
@@ -450,6 +487,26 @@ class SettingsDialog(QDialog):
             self._cmb_device.addItem(f"(枚举设备失败: {exc})", "")
         self._set_combo_data(self._cmb_device, current)
 
+    def _on_asr_provider_changed(self, _idx: int = 0) -> None:
+        is_whisper = str(self._cmb_asr_provider.currentData() or "sensevoice") == "faster_whisper"
+        for w in (
+            self._lbl_whisper_model,
+            self._cmb_whisper_model,
+            self._lbl_whisper_device,
+            self._cmb_whisper_device,
+            self._lbl_whisper_mirror,
+            self._cmb_whisper_mirror,
+        ):
+            w.setVisible(is_whisper)
+        if is_whisper:
+            self._lbl_asr_tip.setText(
+                "Faster-Whisper 首次启动会自动下载对应模型（约 0.5~1.6GB）到 models/faster-whisper，日/韩/多语种与嘈杂音频精度明显优于 SenseVoice-Small。"
+            )
+        else:
+            self._lbl_asr_tip.setText(
+                "SenseVoice-Small 仅占 CPU 不占显存；识别日/韩/中文时，建议在上方手动选定源语言或切换为 Faster-Whisper GPU 模式。"
+            )
+
     def _refresh_model_status(self) -> None:
         mgr = ModelManager(self._config.resolved_model_dir())
         if mgr.is_ready():
@@ -498,6 +555,10 @@ class SettingsDialog(QDialog):
         cfg = copy.deepcopy(self._config)
         cfg.translator = self._collect_translator_config()
         cfg.audio.device_name = str(self._cmb_device.currentData() or "")
+        cfg.asr.provider = str(self._cmb_asr_provider.currentData() or "sensevoice")
+        cfg.asr.whisper_model = str(self._cmb_whisper_model.currentData() or "large-v3-turbo")
+        cfg.asr.whisper_device = str(self._cmb_whisper_device.currentData() or "auto")
+        cfg.asr.whisper_mirror = str(self._cmb_whisper_mirror.currentData() or "hf_mirror")
         cfg.asr.source_language = str(self._cmb_source_lang.currentData() or "auto")
         cfg.asr.min_silence_duration = float(self._spn_silence.value())
         cfg.asr.max_speech_duration = float(self._spn_max_speech.value())

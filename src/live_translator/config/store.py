@@ -6,19 +6,21 @@ import json
 import os
 from pathlib import Path
 
-from live_translator.config.schema import AppConfig, default_data_dir
+from live_translator.config.schema import AppConfig, default_data_dir, legacy_appdata_dir
 
 
 class ConfigStore:
     """Loads and atomically saves AppConfig JSON files."""
 
     def __init__(self, path: Path | None = None) -> None:
+        self._explicit = path is not None
         if path is not None:
             self._path = Path(path)
         else:
             env_path = os.environ.get("LIVE_TRANSLATOR_CONFIG")
             if env_path:
                 self._path = Path(env_path)
+                self._explicit = True
             else:
                 self._path = default_data_dir() / "config.json"
 
@@ -27,10 +29,15 @@ class ConfigStore:
         return self._path
 
     def load(self) -> AppConfig:
-        if not self._path.exists():
+        source = self._path
+        if not source.exists() and not self._explicit:
+            legacy = legacy_appdata_dir() / "config.json"
+            if legacy.is_file():
+                source = legacy
+        if not source.exists():
             return AppConfig()
         try:
-            raw = self._path.read_text(encoding="utf-8")
+            raw = source.read_text(encoding="utf-8")
             data = json.loads(raw)
             return AppConfig.from_dict(data)
         except (OSError, json.JSONDecodeError, TypeError, ValueError):

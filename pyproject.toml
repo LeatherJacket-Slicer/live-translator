@@ -8,6 +8,9 @@ dependencies = [
     "PySide6>=6.7.0",
     "PyAudioWPatch>=0.2.12.6",
     "sherpa-onnx>=1.10.0",
+    "faster-whisper>=1.1.0",
+    "nvidia-cublas-cu12",
+    "nvidia-cudnn-cu12",
     "numpy>=1.26.0",
     "httpx>=0.27.0",
 ]
@@ -30,6 +33,9 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/live_translator"]
+
+[tool.uv]
+required-environments = ["sys_platform == 'win32' and platform_machine == 'AMD64'"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

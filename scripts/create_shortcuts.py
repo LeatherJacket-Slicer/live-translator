@@ -1,4 +1,4 @@
-"""Generate Windows .ico icon and create Desktop + Start Menu shortcuts (no taskbar pin, no autostart)."""
+"""Generate standard Windows 32-bit DIB/PNG .ico icon and create shortcuts (no taskbar pin, no autostart)."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 
 from PySide6.QtCore import QBuffer, QIODevice, Qt
-from PySide6.QtGui import QColor, QFont, QGuiApplication, QLinearGradient, QPainter, QPixmap
+from PySide6.QtGui import QColor, QFont, QGuiApplication, QImage, QLinearGradient, QPainter
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -21,16 +21,17 @@ ICON_PATH = ASSETS_DIR / "live_translator.ico"
 GUI_EXE = PROJECT_ROOT / ".venv" / "Scripts" / "live-translator-gui.exe"
 
 
-def _render_icon_png(size: int) -> bytes:
-    pixmap = QPixmap(size, size)
-    pixmap.fill(Qt.GlobalColor.transparent)
+def _render_icon_image(size: int) -> QImage:
+    """Render a crisp gradient rounded-square icon using QImage software rasterizer."""
+    image = QImage(size, size, QImage.Format.Format_ARGB32)
+    image.fill(Qt.GlobalColor.transparent)
 
-    painter = QPainter(pixmap)
+    painter = QPainter(image)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
 
-    margin = max(1, round(size * 0.06))
-    radius = max(4, round(size * 0.24))
+    margin = max(1, round(size * 0.05))
+    radius = max(3, round(size * 0.24))
     grad = QLinearGradient(0, 0, size, size)
     grad.setColorAt(0.0, QColor("#38BDF8"))
     grad.setColorAt(1.0, QColor("#6366F1"))
@@ -40,40 +41,82 @@ def _render_icon_png(size: int) -> bytes:
 
     painter.setPen(QColor("#FFFFFF"))
     font = QFont("Microsoft YaHei UI")
-    font.setPixelSize(max(10, round(size * 0.56)))
+    font.setPixelSize(max(9, round(size * 0.56)))
     font.setWeight(QFont.Weight.Bold)
     painter.setFont(font)
-    painter.drawText(pixmap.rect(), Qt.AlignmentFlag.AlignCenter, "译")
+    painter.drawText(image.rect(), Qt.AlignmentFlag.AlignCenter, "译")
     painter.end()
+    return image
 
+
+def _encode_dib_frame(image: QImage) -> bytes:
+    """Encode a QImage (ARGB32) as a standard Windows 32-bit BGRA bottom-up DIB + 1-bit AND mask."""
+    argb = image.convertToFormat(QImage.Format.Format_ARGB32)
+    w = argb.width()
+    h = argb.height()
+    bpl = argb.bytesPerLine()
+    raw = bytes(argb.constBits())
+
+    # On little-endian x86/x64, Format_ARGB32 pixels are stored in memory as B, G, R, A.
+    # Windows ICO DIB requires bottom-up row order.
+    xor_rows = bytearray()
+    row_bytes = w * 4
+    for y in range(h - 1, -1, -1):
+        start = y * bpl
+        xor_rows.extend(raw[start : start + row_bytes])
+
+    # 1-bit AND mask (rows padded to 4-byte boundary; 0 = use 32-bit alpha channel)
+    and_row_bytes = ((w + 31) // 32) * 4
+    and_mask = bytes(and_row_bytes * h)
+
+    bmp_header = struct.pack(
+        "<IIIHHIIIIII",
+        40,  # biSize
+        w,  # biWidth
+        h * 2,  # biHeight (XOR + AND)
+        1,  # biPlanes
+        32,  # biBitCount
+        0,  # biCompression = BI_RGB
+        len(xor_rows) + len(and_mask),  # biSizeImage
+        0,
+        0,
+        0,
+        0,
+    )
+    return bmp_header + bytes(xor_rows) + and_mask
+
+
+def _encode_png_frame(image: QImage) -> bytes:
     buf = QBuffer()
     buf.open(QIODevice.OpenModeFlag.WriteOnly)
-    pixmap.save(buf, "PNG")
+    image.save(buf, "PNG")
     return bytes(buf.data())
 
 
 def generate_ico(output_path: Path) -> Path:
-    """Create a crisp multi-resolution PNG-encoded Windows .ico file."""
+    """Create a multi-resolution Windows .ico (32-bit DIB for <=128px, PNG for 256px)."""
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     app = QGuiApplication.instance() or QGuiApplication([])
     _ = app
 
-    sizes = [16, 32, 48, 64, 128, 256]
-    images = [(sz, _render_icon_png(sz)) for sz in sizes]
+    frames: list[tuple[int, bytes]] = []
+    for sz in (16, 32, 48, 64, 128):
+        frames.append((sz, _encode_dib_frame(_render_icon_image(sz))))
+    frames.append((256, _encode_png_frame(_render_icon_image(256))))
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    header = struct.pack("<HHH", 0, 1, len(images))
+    header = struct.pack("<HHH", 0, 1, len(frames))
     entries: list[bytes] = []
-    offset = 6 + 16 * len(images)
+    offset = 6 + 16 * len(frames)
 
-    for sz, png_data in images:
+    for sz, frame_data in frames:
         dim = 0 if sz >= 256 else sz
         entries.append(
-            struct.pack("<BBBBHHII", dim, dim, 0, 0, 1, 32, len(png_data), offset)
+            struct.pack("<BBBBHHII", dim, dim, 0, 0, 1, 32, len(frame_data), offset)
         )
-        offset += len(png_data)
+        offset += len(frame_data)
 
-    payload = header + b"".join(entries) + b"".join(data for _, data in images)
+    payload = header + b"".join(entries) + b"".join(data for _, data in frames)
     output_path.write_bytes(payload)
     return output_path
 
@@ -90,6 +133,14 @@ def _win32_known_folder(csidl: int) -> Path:
     return Path(buf.value)
 
 
+def _refresh_explorer_icons() -> None:
+    try:
+        # SHCNE_ASSOCCHANGED = 0x08000000, SHCNF_IDLIST = 0x0000
+        ctypes.windll.shell32.SHChangeNotify(0x08000000, 0x0000, None, None)
+    except Exception:
+        pass
+
+
 def create_windows_shortcuts() -> tuple[list[tuple[str, Path]], list[tuple[str, str]]]:
     if sys.platform != "win32":
         raise RuntimeError("Windows shortcuts can only be created on Windows.")
@@ -101,7 +152,6 @@ def create_windows_shortcuts() -> tuple[list[tuple[str, Path]], list[tuple[str, 
     icon = generate_ico(ICON_PATH)
     project_lnk = PROJECT_ROOT / "Live Translator.lnk"
 
-    # Create the .lnk inside the project directory first (avoids WScript.Shell COM ANSI bugs on Unicode user paths)
     ps_script = f"""
 $ErrorActionPreference = 'Stop'
 $shell = New-Object -ComObject WScript.Shell
@@ -126,7 +176,6 @@ $shortcut.Save()
     created: list[tuple[str, Path]] = [("Project", project_lnk)]
     failed: list[tuple[str, str]] = []
 
-    # CSIDL_PROGRAMS = 0x0002 (Start Menu Programs), CSIDL_DESKTOPDIRECTORY = 0x0010 (Desktop)
     for name, csidl in (("StartMenu", 0x0002), ("Desktop", 0x0010)):
         try:
             dest_dir = _win32_known_folder(csidl)
@@ -136,12 +185,13 @@ $shortcut.Save()
         except Exception as exc:
             failed.append((name, str(exc)))
 
+    _refresh_explorer_icons()
     return created, failed
 
 
 def main() -> int:
     created, failed = create_windows_shortcuts()
-    print(f"Icon generated: {ICON_PATH}")
+    print(f"Icon generated: {ICON_PATH} ({ICON_PATH.stat().st_size} bytes)")
     for name, path in created:
         print(f"[OK] {name}: {path}")
     for name, reason in failed:

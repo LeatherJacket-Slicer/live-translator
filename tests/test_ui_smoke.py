@@ -78,7 +78,12 @@ def test_overlay_and_dialogs_smoke(tmp_path: Path) -> None:
     tray = SystemTrayController(create_app_icon())
     tray.update_state(is_running=True, click_through=False, visible=True)
 
-    overlay.close()
+    quit_hits: list[bool] = []
+    overlay.quit_requested.connect(lambda: quit_hits.append(True))
+    overlay._btn_quit.click()
+    assert quit_hits == [True]
+
+    overlay.force_close()
     hist_dlg.close()
     settings_dlg.close()
     model_dlg.close()

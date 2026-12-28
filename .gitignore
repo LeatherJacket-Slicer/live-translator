@@ -21,6 +21,7 @@ htmlcov/
 .mypy_cache/
 
 # Local runtime data & models
+/data/
 /models/
 *.onnx
 *.tar.bz2

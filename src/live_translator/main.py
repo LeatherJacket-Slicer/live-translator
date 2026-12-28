@@ -10,6 +10,8 @@ from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMessageBox
 
+from live_translator.asr.base import ASRProvider
+from live_translator.asr.faster_whisper_asr import FasterWhisperASR
 from live_translator.asr.sensevoice import SenseVoiceASR
 from live_translator.asr.vad import SileroVAD
 from live_translator.audio.wasapi_loopback import WasapiLoopbackSource
@@ -57,9 +59,11 @@ class QtPipelineBridge(QObject):
 class AppController(QObject):
     """Owns app lifecycle, configuration, pipeline, overlay, tray, and hotkeys."""
 
-    def __init__(self, app: QApplication) -> None:
+    def __init__(self, app: QApplication, ipc_server: QLocalServer | None = None) -> None:
         super().__init__(app)
         self._app = app
+        self._ipc_server = ipc_server
+        self._shutting_down = False
         self._store = ConfigStore()
         self._config: AppConfig = self._store.load()
         self._history = TranscriptHistory()
@@ -106,6 +110,7 @@ class AppController(QObject):
         self._overlay.open_history_requested.connect(self.open_history)
         self._overlay.open_settings_requested.connect(self.open_settings)
         self._overlay.hide_requested.connect(self.hide_overlay)
+        self._overlay.quit_requested.connect(self.shutdown)
         self._overlay.geometry_changed.connect(self._on_overlay_geometry)
 
         # Tray actions
@@ -165,9 +170,29 @@ class AppController(QObject):
 
     def _ensure_models_ready(self) -> bool:
         mgr = ModelManager(self._config.resolved_model_dir())
-        if mgr.is_ready():
+        if self._config.asr.provider == "faster_whisper":
+            # Faster-Whisper only requires silero_vad.onnx locally; Whisper weights auto-download on load
+            if mgr.paths.silero_vad.is_file():
+                return True
+        elif mgr.is_ready():
             return True
         return self.open_model_manager()
+
+    def _build_asr_provider(self, mgr: ModelManager) -> ASRProvider:
+        if self._config.asr.provider == "faster_whisper":
+            return FasterWhisperASR(
+                model_size=self._config.asr.whisper_model,
+                download_root=mgr.paths.root_dir,
+                device=self._config.asr.whisper_device,
+                num_threads=self._config.asr.num_threads,
+                mirror=self._config.asr.whisper_mirror,
+            )
+        paths = mgr.paths
+        return SenseVoiceASR(
+            model_path=paths.sensevoice_model,
+            tokens_path=paths.sensevoice_tokens,
+            num_threads=self._config.asr.num_threads,
+        )
 
     def _build_pipeline(self) -> TranslationPipeline:
         mgr = ModelManager(self._config.resolved_model_dir())
@@ -180,11 +205,7 @@ class AppController(QObject):
             max_speech_duration=self._config.asr.max_speech_duration,
             num_threads=1,
         )
-        asr = SenseVoiceASR(
-            model_path=paths.sensevoice_model,
-            tokens_path=paths.sensevoice_tokens,
-            num_threads=self._config.asr.num_threads,
-        )
+        asr = self._build_asr_provider(mgr)
         translator = OpenAICompatTranslator(self._config.translator)
         return TranslationPipeline(
             config=self._config,
@@ -277,6 +298,10 @@ class AppController(QObject):
     def open_settings(self) -> None:
         old_device = self._config.audio.device_name
         old_vad = (
+            self._config.asr.provider,
+            self._config.asr.whisper_model,
+            self._config.asr.whisper_device,
+            self._config.asr.whisper_mirror,
             self._config.asr.min_silence_duration,
             self._config.asr.max_speech_duration,
             self._config.asr.num_threads,
@@ -301,6 +326,10 @@ class AppController(QObject):
             self._sync_tray_labels()
 
             new_vad = (
+                self._config.asr.provider,
+                self._config.asr.whisper_model,
+                self._config.asr.whisper_device,
+                self._config.asr.whisper_mirror,
                 self._config.asr.min_silence_duration,
                 self._config.asr.max_speech_duration,
                 self._config.asr.num_threads,
@@ -396,12 +425,21 @@ class AppController(QObject):
         )
 
     def shutdown(self) -> None:
+        if self._shutting_down:
+            return
+        self._shutting_down = True
         self._hotkeys.unregister_all()
         if self._pipeline is not None:
             self._pipeline.stop()
             self._pipeline = None
+        if self._history_dialog is not None:
+            self._history_dialog.close()
+            self._history_dialog = None
+        if self._ipc_server is not None:
+            self._ipc_server.close()
+            QLocalServer.removeServer(_SINGLE_INSTANCE_KEY)
         self._tray.hide()
-        self._overlay.close()
+        self._overlay.force_close()
         self._app.quit()
 
 
@@ -450,7 +488,7 @@ def main() -> int:
     ipc_server = QLocalServer(app)
     ipc_server.listen(_SINGLE_INSTANCE_KEY)
 
-    controller = AppController(app)
+    controller = AppController(app, ipc_server=ipc_server)
 
     def _on_ipc_connection() -> None:
         conn = ipc_server.nextPendingConnection()

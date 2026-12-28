@@ -185,6 +185,11 @@ class TranslationPipeline:
             self._vad_thread.join(timeout=3.0)
         self._vad_thread = None
 
+        try:
+            self._asr.unload()
+        except Exception:
+            logger.debug("Error unloading ASR provider", exc_info=True)
+
         if self._async_loop is not None and self._async_loop.is_running():
             try:
                 fut = asyncio.run_coroutine_threadsafe(self._translator.close(), self._async_loop)
