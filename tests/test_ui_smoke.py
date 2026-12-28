@@ -75,6 +75,7 @@ def test_overlay_and_dialogs_smoke(tmp_path: Path) -> None:
     assert settings_dlg.result_config().translator.api_key == "sk-demo-key"
 
     model_dlg = ModelDownloadDialog(tmp_path / "models")
+    whisper_dlg = ModelDownloadDialog(tmp_path / "models", mode="faster_whisper", whisper_model="large-v3-turbo")
     tray = SystemTrayController(create_app_icon())
     tray.update_state(is_running=True, click_through=False, visible=True)
 
@@ -87,3 +88,4 @@ def test_overlay_and_dialogs_smoke(tmp_path: Path) -> None:
     hist_dlg.close()
     settings_dlg.close()
     model_dlg.close()
+    whisper_dlg.close()

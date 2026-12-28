@@ -61,12 +61,14 @@ class FasterWhisperASR(ASRProvider):
         self,
         model_size: str = "large-v3-turbo",
         download_root: Path | None = None,
+        local_model_dir: Path | None = None,
         device: str = "auto",
         num_threads: int = 4,
         mirror: str = "hf_mirror",
     ) -> None:
         self._model_size = model_size.strip() or "large-v3-turbo"
         self._download_root = Path(download_root) if download_root else None
+        self._local_model_dir = Path(local_model_dir) if local_model_dir else None
         self._device_pref = device.strip().lower() or "auto"
         self._num_threads = max(1, int(num_threads))
         self._mirror = mirror.strip().lower() or "hf_mirror"
@@ -112,6 +114,18 @@ class FasterWhisperASR(ASRProvider):
 
     def _load_unlocked(self) -> None:
         register_nvidia_dll_dirs()
+
+        # Keep any HF cache strictly inside project models dir & disable Rust hf-xet
+        # to prevent Windows C:\Users\...\cache PermissionError (os error 5).
+        os.environ["HF_HUB_DISABLE_XET"] = "1"
+        os.environ["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
+        if self._download_root is not None:
+            hf_cache = self._download_root / "hf_cache"
+            hf_cache.mkdir(parents=True, exist_ok=True)
+            os.environ["HF_HOME"] = str(hf_cache)
+            os.environ["HF_HUB_CACHE"] = str(hf_cache / "hub")
+            os.environ["HF_XET_CACHE"] = str(hf_cache / "xet")
+
         if self._mirror == "hf_mirror":
             os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
         elif os.environ.get("HF_ENDPOINT") == "https://hf-mirror.com":
@@ -122,8 +136,14 @@ class FasterWhisperASR(ASRProvider):
         except ImportError as exc:
             raise RuntimeError("未安装 faster-whisper，请先运行 `uv sync`。") from exc
 
+        use_local = (
+            self._local_model_dir is not None
+            and (self._local_model_dir / "model.bin").is_file()
+        )
+        model_arg = str(self._local_model_dir) if use_local else self._model_size
+
         dl_root: str | None = None
-        if self._download_root is not None:
+        if not use_local and self._download_root is not None:
             whisper_dir = self._download_root / "faster-whisper"
             whisper_dir.mkdir(parents=True, exist_ok=True)
             dl_root = str(whisper_dir)
@@ -132,17 +152,19 @@ class FasterWhisperASR(ASRProvider):
         for dev, compute_type in self._resolve_device_and_compute():
             try:
                 logger.info(
-                    "Loading Faster-Whisper model=%s device=%s compute_type=%s",
-                    self._model_size,
+                    "Loading Faster-Whisper model=%s local=%s device=%s compute_type=%s",
+                    model_arg,
+                    use_local,
                     dev,
                     compute_type,
                 )
                 self._model = WhisperModel(
-                    self._model_size,
+                    model_arg,
                     device=dev,
                     compute_type=compute_type,
                     cpu_threads=self._num_threads,
                     download_root=dl_root,
+                    local_files_only=use_local,
                 )
                 self._active_device = f"{dev} ({compute_type})"
                 return

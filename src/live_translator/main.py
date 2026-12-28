@@ -6,7 +6,7 @@ import logging
 import signal
 import sys
 
-from PySide6.QtCore import QObject, QTimer, Signal
+from PySide6.QtCore import QObject, QThread, QTimer, Signal
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMessageBox
 
@@ -56,6 +56,24 @@ class QtPipelineBridge(QObject):
         )
 
 
+class _PipelineStartWorker(QThread):
+    """Starts TranslationPipeline off the Qt main thread so loading large models never freezes UI."""
+
+    finished_result = Signal(bool, str)
+
+    def __init__(self, pipeline: TranslationPipeline, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._pipeline = pipeline
+
+    def run(self) -> None:
+        try:
+            self._pipeline.start()
+            self.finished_result.emit(True, "")
+        except Exception as exc:
+            logger.exception("Could not start pipeline")
+            self.finished_result.emit(False, str(exc))
+
+
 class AppController(QObject):
     """Owns app lifecycle, configuration, pipeline, overlay, tray, and hotkeys."""
 
@@ -72,6 +90,7 @@ class AppController(QObject):
         self._audio_source = WasapiLoopbackSource()
         self._bridge = QtPipelineBridge(self)
         self._pipeline: TranslationPipeline | None = None
+        self._start_worker: _PipelineStartWorker | None = None
         self._pipeline_state: PipelineState = "idle"
         self._history_dialog: HistoryDialog | None = None
 
@@ -166,8 +185,18 @@ class AppController(QObject):
 
     def _check_models_on_startup(self) -> None:
         mgr = ModelManager(self._config.resolved_model_dir())
-        if not mgr.is_ready():
-            self._overlay.show_toast("首次使用需下载本地语音模型（~230MB）")
+        ready = (
+            mgr.is_whisper_ready(self._config.asr.whisper_model)
+            if self._config.asr.provider == "faster_whisper"
+            else mgr.is_ready()
+        )
+        if not ready:
+            label = (
+                f"Faster-Whisper ({self._config.asr.whisper_model})"
+                if self._config.asr.provider == "faster_whisper"
+                else "SenseVoice-Small (~230MB)"
+            )
+            self._overlay.show_toast(f"请先下载本地语音模型：{label}")
             self.open_model_manager()
         else:
             translator = OpenAICompatTranslator(self._config.translator)
@@ -178,8 +207,7 @@ class AppController(QObject):
     def _ensure_models_ready(self) -> bool:
         mgr = ModelManager(self._config.resolved_model_dir())
         if self._config.asr.provider == "faster_whisper":
-            # Faster-Whisper only requires silero_vad.onnx locally; Whisper weights auto-download on load
-            if mgr.paths.silero_vad.is_file():
+            if mgr.is_whisper_ready(self._config.asr.whisper_model):
                 return True
         elif mgr.is_ready():
             return True
@@ -190,6 +218,7 @@ class AppController(QObject):
             return FasterWhisperASR(
                 model_size=self._config.asr.whisper_model,
                 download_root=mgr.paths.root_dir,
+                local_model_dir=mgr.whisper_dir(self._config.asr.whisper_model),
                 device=self._config.asr.whisper_device,
                 num_threads=self._config.asr.num_threads,
                 mirror=self._config.asr.whisper_mirror,
@@ -224,6 +253,8 @@ class AppController(QObject):
         )
 
     def toggle_running(self) -> None:
+        if self._start_worker is not None and self._start_worker.isRunning():
+            return
         if self._pipeline is not None and self._pipeline.is_running:
             if self._pipeline.is_paused:
                 self._pipeline.resume()
@@ -237,10 +268,21 @@ class AppController(QObject):
 
         try:
             self._pipeline = self._build_pipeline()
-            self._pipeline.start()
         except Exception as exc:
-            logger.exception("Could not start pipeline")
-            self._overlay.set_pipeline_status("error", f"启动失败：{exc}")
+            logger.exception("Could not initialize pipeline")
+            self._overlay.set_pipeline_status("error", f"初始化失败：{exc}")
+            self._pipeline = None
+            self._sync_tray_labels()
+            return
+
+        self._overlay.set_pipeline_status("starting", "正在加载本地语音模型…")
+        self._start_worker = _PipelineStartWorker(self._pipeline, self)
+        self._start_worker.finished_result.connect(self._on_pipeline_started)
+        self._start_worker.start()
+
+    def _on_pipeline_started(self, ok: bool, error_msg: str) -> None:
+        if not ok:
+            self._overlay.set_pipeline_status("error", f"启动失败：{error_msg}")
             self._pipeline = None
         self._sync_tray_labels()
 
@@ -293,13 +335,29 @@ class AppController(QObject):
         self._history_dialog.raise_()
         self._history_dialog.activateWindow()
 
-    def open_model_manager(self) -> bool:
-        dlg = ModelDownloadDialog(self._config.resolved_model_dir())
+    def open_model_manager(
+        self,
+        mode: str | None = None,
+        whisper_model: str | None = None,
+        default_mirror: str | None = None,
+    ) -> bool:
+        use_mode = mode or self._config.asr.provider
+        use_wmodel = whisper_model or self._config.asr.whisper_model
+        use_mirror = default_mirror or self._config.asr.whisper_mirror
+        dlg = ModelDownloadDialog(
+            self._config.resolved_model_dir(),
+            mode=use_mode,
+            whisper_model=use_wmodel,
+            default_mirror=use_mirror,
+        )
         accepted = dlg.exec() == ModelDownloadDialog.DialogCode.Accepted
         if dlg.selected_model_dir != self._config.resolved_model_dir():
             self._config.asr.model_dir = str(dlg.selected_model_dir)
-            self._store.save(self._config)
-        return accepted or ModelManager(self._config.resolved_model_dir()).is_ready()
+            self._save_config_safe()
+        mgr = ModelManager(self._config.resolved_model_dir())
+        if use_mode == "faster_whisper":
+            return accepted or mgr.is_whisper_ready(use_wmodel)
+        return accepted or mgr.is_ready()
 
     def open_settings(self) -> None:
         old_device = self._config.audio.device_name
@@ -317,7 +375,9 @@ class AppController(QObject):
         dlg = SettingsDialog(self._config, self._audio_source.list_devices)
         dlg.overlay_preview_changed.connect(self._on_overlay_preview)
         dlg.open_model_manager_requested.connect(
-            lambda: self._open_model_manager_from_settings(dlg)
+            lambda provider, wmodel, wmirror: self._open_model_manager_from_settings(
+                dlg, provider, wmodel, wmirror
+            )
         )
 
         if dlg.exec() == SettingsDialog.DialogCode.Accepted:
@@ -350,9 +410,23 @@ class AppController(QObject):
                 )
             if saved:
                 self._overlay.show_toast(f"设置已保存（翻译模型：{self._config.translator.model}）")
+            if self._config.asr.provider == "faster_whisper":
+                mgr = ModelManager(self._config.resolved_model_dir())
+                if not mgr.is_whisper_ready(self._config.asr.whisper_model):
+                    self.open_model_manager()
 
-    def _open_model_manager_from_settings(self, dlg: SettingsDialog) -> None:
-        self.open_model_manager()
+    def _open_model_manager_from_settings(
+        self,
+        dlg: SettingsDialog,
+        provider: str,
+        whisper_model: str,
+        whisper_mirror: str,
+    ) -> None:
+        self.open_model_manager(
+            mode=provider,
+            whisper_model=whisper_model,
+            default_mirror=whisper_mirror,
+        )
         dlg.refresh_model_status(self._config.asr.model_dir)
 
     def _on_overlay_preview(self, preview: OverlayConfig) -> None:

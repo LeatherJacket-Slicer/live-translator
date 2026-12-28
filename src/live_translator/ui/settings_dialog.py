@@ -127,7 +127,7 @@ class SettingsDialog(QDialog):
     """Multi-tab configuration dialog with live overlay appearance preview."""
 
     overlay_preview_changed = Signal(OverlayConfig)
-    open_model_manager_requested = Signal()
+    open_model_manager_requested = Signal(str, str, str)
 
     def __init__(
         self,
@@ -289,6 +289,7 @@ class SettingsDialog(QDialog):
         for code, label in WHISPER_MODELS:
             self._cmb_whisper_model.addItem(label, code)
         self._set_combo_data(self._cmb_whisper_model, self._config.asr.whisper_model)
+        self._cmb_whisper_model.currentIndexChanged.connect(lambda _i: self._refresh_model_status())
         self._lbl_whisper_model = QLabel("Whisper 模型：")
         form.addRow(self._lbl_whisper_model, self._cmb_whisper_model)
 
@@ -348,7 +349,7 @@ class SettingsDialog(QDialog):
         self._lbl_model_status = QLabel()
         self._lbl_model_status.setWordWrap(True)
         self._btn_manage_models = QPushButton("下载 / 管理模型")
-        self._btn_manage_models.clicked.connect(self.open_model_manager_requested.emit)
+        self._btn_manage_models.clicked.connect(self._emit_open_model_manager)
         model_row.addWidget(self._lbl_model_status, stretch=1)
         model_row.addWidget(self._btn_manage_models)
         form.addRow("本地 ASR 模型：", model_row)
@@ -506,9 +507,29 @@ class SettingsDialog(QDialog):
             self._lbl_asr_tip.setText(
                 "SenseVoice-Small 仅占 CPU 不占显存；识别日/韩/中文时，建议在上方手动选定源语言或切换为 Faster-Whisper GPU 模式。"
             )
+        self._refresh_model_status()
+
+    def _emit_open_model_manager(self) -> None:
+        provider = str(self._cmb_asr_provider.currentData() or "sensevoice")
+        wmodel = str(self._cmb_whisper_model.currentData() or "large-v3-turbo")
+        wmirror = str(self._cmb_whisper_mirror.currentData() or "hf_mirror")
+        self.open_model_manager_requested.emit(provider, wmodel, wmirror)
 
     def _refresh_model_status(self) -> None:
         mgr = ModelManager(self._config.resolved_model_dir())
+        provider = str(self._cmb_asr_provider.currentData() or "sensevoice")
+        if provider == "faster_whisper":
+            wmodel = str(self._cmb_whisper_model.currentData() or "large-v3-turbo")
+            if mgr.is_whisper_ready(wmodel):
+                self._lbl_model_status.setStyleSheet("color: #4ADE80;")
+                self._lbl_model_status.setText(
+                    f"已就绪（Faster-Whisper {wmodel} + Silero VAD）\n{mgr.whisper_dir(wmodel)}"
+                )
+            else:
+                self._lbl_model_status.setStyleSheet("color: #FBBF24;")
+                self._lbl_model_status.setText("尚未下载（点击右侧按钮立即下载）：\n" + "、".join(mgr.missing_whisper_files(wmodel)))
+            return
+
         if mgr.is_ready():
             self._lbl_model_status.setStyleSheet("color: #4ADE80;")
             self._lbl_model_status.setText(f"已就绪（SenseVoice-Small INT8 + Silero VAD）\n{mgr.paths.root_dir}")

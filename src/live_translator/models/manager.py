@@ -23,6 +23,37 @@ VAD_GITHUB_URL = (
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx"
 )
 
+WHISPER_REPOS: dict[str, tuple[str, list[tuple[str, int]]]] = {
+    "large-v3-turbo": (
+        "dropbox-dash/faster-whisper-large-v3-turbo",
+        [
+            ("config.json", 50),
+            ("preprocessor_config.json", 50),
+            ("tokenizer.json", 10_000),
+            ("vocabulary.json", 10_000),
+            ("model.bin", 100 * 1024 * 1024),
+        ],
+    ),
+    "medium": (
+        "Systran/faster-whisper-medium",
+        [
+            ("config.json", 50),
+            ("tokenizer.json", 10_000),
+            ("vocabulary.txt", 10_000),
+            ("model.bin", 100 * 1024 * 1024),
+        ],
+    ),
+    "small": (
+        "Systran/faster-whisper-small",
+        [
+            ("config.json", 50),
+            ("tokenizer.json", 10_000),
+            ("vocabulary.txt", 10_000),
+            ("model.bin", 50 * 1024 * 1024),
+        ],
+    ),
+}
+
 DOWNLOAD_MIRRORS: list[tuple[str, str]] = [
     ("hf_mirror", "国内镜像 (hf-mirror.com，推荐)"),
     ("huggingface", "HuggingFace 官方源"),
@@ -92,6 +123,79 @@ class ModelManager:
         if not self._valid_file(p.silero_vad, MIN_VAD_BYTES):
             missing.append("Silero VAD 模型 (silero_vad.onnx)")
         return missing
+
+    def whisper_dir(self, model_size: str) -> Path:
+        return self._root_dir / "faster-whisper" / (model_size.strip() or "large-v3-turbo")
+
+    def missing_whisper_files(self, model_size: str) -> list[str]:
+        p = self.paths
+        missing: list[str] = []
+        if not self._valid_file(p.silero_vad, MIN_VAD_BYTES):
+            missing.append("Silero VAD 模型 (silero_vad.onnx)")
+        spec = WHISPER_REPOS.get(model_size)
+        if spec is None:
+            missing.append(f"未知 Whisper 模型 ({model_size})")
+            return missing
+        wdir = self.whisper_dir(model_size)
+        _, file_specs = spec
+        for fname, min_bytes in file_specs:
+            if not self._valid_file(wdir / fname, min_bytes):
+                missing.append(f"Faster-Whisper {model_size} ({fname})")
+        return missing
+
+    def is_whisper_ready(self, model_size: str) -> bool:
+        return len(self.missing_whisper_files(model_size)) == 0
+
+    def download_whisper(
+        self,
+        model_size: str,
+        mirror: str = "hf_mirror",
+        progress_cb: Callable[[DownloadProgress], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> Path:
+        spec = WHISPER_REPOS.get(model_size)
+        if spec is None:
+            raise ValueError(f"不支持的 Faster-Whisper 模型规格: {model_size}")
+        repo_id, file_specs = spec
+
+        p = self.paths
+        wdir = self.whisper_dir(model_size)
+        p.root_dir.mkdir(parents=True, exist_ok=True)
+        wdir.mkdir(parents=True, exist_ok=True)
+
+        host = "https://huggingface.co" if mirror == "huggingface" else "https://hf-mirror.com"
+        tasks: list[tuple[str, str, Path, int]] = []
+        if not self._valid_file(p.silero_vad, MIN_VAD_BYTES):
+            vad_url = (
+                VAD_GITHUB_URL
+                if mirror == "github"
+                else f"{host}/{VAD_REPO}/resolve/main/silero_vad.onnx"
+            )
+            tasks.append(("silero_vad.onnx", vad_url, p.silero_vad, MIN_VAD_BYTES))
+
+        for fname, min_bytes in file_specs:
+            dest = wdir / fname
+            if not self._valid_file(dest, min_bytes):
+                url = f"{host}/{repo_id}/resolve/main/{fname}"
+                tasks.append((f"{model_size}/{fname}", url, dest, min_bytes))
+
+        total_files = len(tasks)
+        for idx, (label, url, dest, _min_size) in enumerate(tasks, start=1):
+            self._download_file(
+                url=url,
+                dest=dest,
+                label=label,
+                file_index=idx,
+                file_count=total_files,
+                progress_cb=progress_cb,
+                cancel_event=cancel_event,
+            )
+
+        if not self.is_whisper_ready(model_size):
+            raise RuntimeError(
+                f"Whisper 模型校验未通过，缺失: {', '.join(self.missing_whisper_files(model_size))}"
+            )
+        return wdir
 
     @staticmethod
     def _valid_file(path: Path, min_bytes: int) -> bool:
@@ -233,38 +337,60 @@ class ModelManager:
     ) -> None:
         part_path = dest.with_suffix(dest.suffix + ".part")
         timeout = httpx.Timeout(connect=20.0, read=60.0, write=30.0, pool=20.0)
-        try:
-            with httpx.Client(follow_redirects=True, timeout=timeout) as client:
-                with client.stream("GET", url) as resp:
-                    resp.raise_for_status()
-                    total = int(resp.headers.get("content-length") or 0)
-                    downloaded = 0
-                    start_ts = time.monotonic()
-                    last_report = 0.0
-                    with part_path.open("wb") as fh:
-                        for chunk in resp.iter_bytes(chunk_size=128 * 1024):
-                            if cancel_event is not None and cancel_event.is_set():
-                                raise DownloadCancelledError("已取消模型下载")
-                            if not chunk:
-                                continue
-                            fh.write(chunk)
-                            downloaded += len(chunk)
-                            now = time.monotonic()
-                            if progress_cb and (now - last_report >= 0.1 or downloaded == total):
-                                elapsed = max(now - start_ts, 1e-3)
-                                progress_cb(
-                                    DownloadProgress(
-                                        stage="downloading",
-                                        file_name=label,
-                                        downloaded_bytes=downloaded,
-                                        total_bytes=total,
-                                        speed_bps=downloaded / elapsed,
-                                        file_index=file_index,
-                                        file_count=file_count,
+        max_attempts = 4
+        last_exc: Exception | None = None
+
+        for attempt in range(1, max_attempts + 1):
+            if cancel_event is not None and cancel_event.is_set():
+                raise DownloadCancelledError("已取消模型下载")
+            try:
+                with httpx.Client(follow_redirects=True, timeout=timeout) as client:
+                    with client.stream("GET", url) as resp:
+                        if resp.status_code in {429, 502, 503, 504} and attempt < max_attempts:
+                            time.sleep(1.5 * attempt)
+                            continue
+                        resp.raise_for_status()
+                        total = int(resp.headers.get("content-length") or 0)
+                        downloaded = 0
+                        start_ts = time.monotonic()
+                        last_report = 0.0
+                        with part_path.open("wb") as fh:
+                            for chunk in resp.iter_bytes(chunk_size=128 * 1024):
+                                if cancel_event is not None and cancel_event.is_set():
+                                    raise DownloadCancelledError("已取消模型下载")
+                                if not chunk:
+                                    continue
+                                fh.write(chunk)
+                                downloaded += len(chunk)
+                                now = time.monotonic()
+                                if progress_cb and (
+                                    now - last_report >= 0.1 or downloaded == total
+                                ):
+                                    elapsed = max(now - start_ts, 1e-3)
+                                    progress_cb(
+                                        DownloadProgress(
+                                            stage="downloading",
+                                            file_name=label,
+                                            downloaded_bytes=downloaded,
+                                            total_bytes=total,
+                                            speed_bps=downloaded / elapsed,
+                                            file_index=file_index,
+                                            file_count=file_count,
+                                        )
                                     )
-                                )
-                                last_report = now
-            os.replace(part_path, dest)
-        except Exception:
-            part_path.unlink(missing_ok=True)
-            raise
+                                    last_report = now
+                os.replace(part_path, dest)
+                return
+            except DownloadCancelledError:
+                part_path.unlink(missing_ok=True)
+                raise
+            except (httpx.HTTPError, OSError) as exc:
+                part_path.unlink(missing_ok=True)
+                last_exc = exc
+                if attempt < max_attempts:
+                    time.sleep(1.5 * attempt)
+                    continue
+                raise
+
+        if last_exc is not None:
+            raise last_exc

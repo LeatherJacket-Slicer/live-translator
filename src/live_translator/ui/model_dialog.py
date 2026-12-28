@@ -71,20 +71,40 @@ class _DownloadWorker(QThread):
     progress_updated = Signal(object)
     completed = Signal(bool, str)
 
-    def __init__(self, manager: ModelManager, mirror: str, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        manager: ModelManager,
+        mirror: str,
+        mode: str = "sensevoice",
+        whisper_model: str = "large-v3-turbo",
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self._manager = manager
         self._mirror = mirror
+        self._mode = mode
+        self._whisper_model = whisper_model
         self.cancel_event = threading.Event()
 
     def run(self) -> None:
         try:
-            self._manager.download_all(
-                mirror=self._mirror,
-                progress_cb=self.progress_updated.emit,
-                cancel_event=self.cancel_event,
-            )
-            self.completed.emit(True, "全部本地模型已下载并校验通过！")
+            if self._mode == "faster_whisper":
+                self._manager.download_whisper(
+                    model_size=self._whisper_model,
+                    mirror=self._mirror,
+                    progress_cb=self.progress_updated.emit,
+                    cancel_event=self.cancel_event,
+                )
+                self.completed.emit(
+                    True, f"Faster-Whisper ({self._whisper_model}) 与 Silero VAD 已下载完成！"
+                )
+            else:
+                self._manager.download_all(
+                    mirror=self._mirror,
+                    progress_cb=self.progress_updated.emit,
+                    cancel_event=self.cancel_event,
+                )
+                self.completed.emit(True, "全部本地模型已下载并校验通过！")
         except DownloadCancelledError:
             self.completed.emit(False, "已取消下载。")
         except Exception as exc:
@@ -92,12 +112,24 @@ class _DownloadWorker(QThread):
 
 
 class ModelDownloadDialog(QDialog):
-    """Guides users through downloading SenseVoice-Small INT8 + Silero VAD models."""
+    """Guides users through downloading SenseVoice-Small INT8 or Faster-Whisper + Silero VAD models."""
 
-    def __init__(self, model_dir: Path, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        model_dir: Path,
+        mode: str = "sensevoice",
+        whisper_model: str = "large-v3-turbo",
+        default_mirror: str = "hf_mirror",
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("本地语音模型下载 — Live Translator")
-        self.resize(520, 290)
+        self._mode = mode
+        self._whisper_model = whisper_model
+        title_model = (
+            f"Faster-Whisper ({whisper_model})" if mode == "faster_whisper" else "SenseVoice-Small"
+        )
+        self.setWindowTitle(f"本地语音模型下载 ({title_model}) — Live Translator")
+        self.resize(540, 300)
         self.setStyleSheet(_MODEL_QSS)
 
         self._model_dir = Path(model_dir)
@@ -107,10 +139,17 @@ class ModelDownloadDialog(QDialog):
         root.setContentsMargins(16, 16, 16, 16)
         root.setSpacing(12)
 
-        intro = QLabel(
-            "Live Translator 使用本地 SenseVoice-Small INT8 (~230MB) 与 Silero VAD (~1.8MB) "
-            "进行离线语音识别，仅占用 CPU、不消耗显卡显存。"
-        )
+        if mode == "faster_whisper":
+            intro_text = (
+                f"正在准备高精度多语种模型 Faster-Whisper ({whisper_model}) 与 Silero VAD。"
+                "模型将直接下载到下方本地目录（绕过系统缓存目录，无权限报错），如果你开了代理推荐切到「HuggingFace 官方源」。"
+            )
+        else:
+            intro_text = (
+                "Live Translator 使用本地 SenseVoice-Small INT8 (~230MB) 与 Silero VAD (~1.8MB) "
+                "进行离线语音识别，仅占用 CPU、不消耗显卡显存。"
+            )
+        intro = QLabel(intro_text)
         intro.setWordWrap(True)
         root.addWidget(intro)
 
@@ -119,7 +158,13 @@ class ModelDownloadDialog(QDialog):
 
         self._cmb_mirror = QComboBox()
         for key, label in DOWNLOAD_MIRRORS:
+            if mode == "faster_whisper" and key == "github":
+                continue
             self._cmb_mirror.addItem(label, key)
+        for idx in range(self._cmb_mirror.count()):
+            if self._cmb_mirror.itemData(idx) == default_mirror:
+                self._cmb_mirror.setCurrentIndex(idx)
+                break
         form.addRow("下载源：", self._cmb_mirror)
 
         dir_row = QHBoxLayout()
@@ -159,9 +204,19 @@ class ModelDownloadDialog(QDialog):
     def selected_model_dir(self) -> Path:
         return self._model_dir
 
+    def _is_target_ready(self, mgr: ModelManager) -> bool:
+        if self._mode == "faster_whisper":
+            return mgr.is_whisper_ready(self._whisper_model)
+        return mgr.is_ready()
+
+    def _missing_target_files(self, mgr: ModelManager) -> list[str]:
+        if self._mode == "faster_whisper":
+            return mgr.missing_whisper_files(self._whisper_model)
+        return mgr.missing_files()
+
     def _refresh_status(self) -> None:
         mgr = ModelManager(self._model_dir)
-        if mgr.is_ready():
+        if self._is_target_ready(mgr):
             self._progress.setValue(100)
             self._lbl_status.setStyleSheet("color: #4ADE80;")
             self._lbl_status.setText("当前目录的本地模型文件已完整就绪，可以直接使用。")
@@ -169,7 +224,7 @@ class ModelDownloadDialog(QDialog):
         else:
             self._progress.setValue(0)
             self._lbl_status.setStyleSheet("color: #FBBF24;")
-            self._lbl_status.setText("待下载：" + "、".join(mgr.missing_files()))
+            self._lbl_status.setText("待下载：" + "、".join(self._missing_target_files(mgr)))
             self._btn_start.setText("开始下载")
 
     def _pick_dir(self) -> None:
@@ -183,7 +238,7 @@ class ModelDownloadDialog(QDialog):
         if self._worker and self._worker.isRunning():
             return
         mgr = ModelManager(self._model_dir)
-        if mgr.is_ready():
+        if self._is_target_ready(mgr):
             self.accept()
             return
 
@@ -195,7 +250,13 @@ class ModelDownloadDialog(QDialog):
         self._lbl_status.setStyleSheet("color: #38BDF8;")
         self._lbl_status.setText("正在连接下载源…")
 
-        self._worker = _DownloadWorker(mgr, mirror, self)
+        self._worker = _DownloadWorker(
+            mgr,
+            mirror=mirror,
+            mode=self._mode,
+            whisper_model=self._whisper_model,
+            parent=self,
+        )
         self._worker.progress_updated.connect(self._on_progress)
         self._worker.completed.connect(self._on_completed)
         self._worker.start()
