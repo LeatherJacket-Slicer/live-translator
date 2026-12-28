@@ -20,14 +20,23 @@ htmlcov/
 .ruff_cache/
 .mypy_cache/
 
-# Local runtime data & models
+# Local runtime data, secrets & models
 /data/
 /models/
 *.onnx
+*.bin
+*.pt
+*.pth
+*.safetensors
+*.gguf
 *.tar.bz2
 *.part
+*.log
 config.json
 .env
+.env.*
+*.key
+*.pem
 
 # IDE & OS
 .vscode/
