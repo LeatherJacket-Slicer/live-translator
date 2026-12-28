@@ -38,33 +38,30 @@ def build_translation_messages(
     context: list[TranslationContextItem],
     extra_instruction: str = "",
 ) -> list[dict[str, str]]:
-    """Build concise, high-precision OpenAI chat messages for live subtitle translation."""
+    """Build compact, low-latency OpenAI chat messages for live subtitle translation."""
     tgt_en = _TARGET_NAME_EN.get(target_lang, TARGET_LANG_LABELS.get(target_lang, target_lang))
-    system_parts = [
-        f"You are a professional real-time subtitle translator translating spoken audio into {tgt_en}.",
-        "Rules:",
-        "1. Output ONLY the translated subtitle text. No explanations, no prefixes, no quotes, no markdown.",
-        "2. Keep the translation concise, natural, and faithful to spoken tone and context.",
-        "3. Fix obvious speech-recognition homophone typos using context when clear.",
-        "4. Preserve proper nouns, code terms, and brand names naturally.",
-    ]
+    system_text = (
+        f"Real-time subtitle translator to {tgt_en}. "
+        "Output ONLY the concise, natural spoken translation. No notes, quotes, or explanations. "
+        "Fix obvious ASR typos from context."
+    )
     if extra_instruction.strip():
-        system_parts.append(f"5. Additional user preference: {extra_instruction.strip()}")
+        system_text += f" Preference: {extra_instruction.strip()}"
 
     user_lines: list[str] = []
     if context:
-        user_lines.append("Recent context (for coherence only, DO NOT re-translate):")
+        user_lines.append("Context (reference only, do not re-translate):")
         for item in context:
-            user_lines.append(f"- Source: {item.source_text}")
             if item.translated_text:
-                user_lines.append(f"  Translation: {item.translated_text}")
+                user_lines.append(f"{item.source_text} => {item.translated_text}")
+            else:
+                user_lines.append(item.source_text)
         user_lines.append("")
 
-    lang_hint = f" (detected source language: {source_lang})" if source_lang and source_lang != "auto" else ""
-    user_lines.append(f"Translate ONLY this spoken line into {tgt_en}{lang_hint}:")
-    user_lines.append(text.strip())
+    lang_hint = f" [{source_lang}]" if source_lang and source_lang != "auto" else ""
+    user_lines.append(f"Translate{lang_hint}: {text.strip()}")
 
     return [
-        {"role": "system", "content": "\n".join(system_parts)},
+        {"role": "system", "content": system_text},
         {"role": "user", "content": "\n".join(user_lines)},
     ]

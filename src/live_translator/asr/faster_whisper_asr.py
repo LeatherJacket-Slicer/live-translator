@@ -196,7 +196,7 @@ class FasterWhisperASR(ASRProvider):
             segments, info = self._model.transcribe(
                 samples,
                 language=whisper_lang,
-                beam_size=3 if is_final else 1,
+                beam_size=1,
                 best_of=1,
                 temperature=0.0,
                 vad_filter=False,

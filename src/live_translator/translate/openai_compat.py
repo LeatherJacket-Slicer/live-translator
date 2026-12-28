@@ -161,7 +161,8 @@ class OpenAICompatTranslator(TranslatorProvider):
             "model": self._config.model.strip(),
             "messages": messages,
             "stream": True,
-            "temperature": 0.2,
+            "temperature": 0.1,
+            "max_tokens": 160,
         }
 
         client = self._get_client()

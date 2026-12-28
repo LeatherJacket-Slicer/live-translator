@@ -182,7 +182,7 @@ class TranslationPipeline:
             logger.debug("Error stopping audio source", exc_info=True)
 
         if self._vad_thread is not None and self._vad_thread.is_alive():
-            self._vad_thread.join(timeout=3.0)
+            self._vad_thread.join(timeout=1.5)
         self._vad_thread = None
 
         try:
@@ -193,13 +193,13 @@ class TranslationPipeline:
         if self._async_loop is not None and self._async_loop.is_running():
             try:
                 fut = asyncio.run_coroutine_threadsafe(self._translator.close(), self._async_loop)
-                fut.result(timeout=2.0)
+                fut.result(timeout=1.0)
             except Exception:
                 pass
             self._async_loop.call_soon_threadsafe(self._async_loop.stop)
 
         if self._async_thread is not None and self._async_thread.is_alive():
-            self._async_thread.join(timeout=3.0)
+            self._async_thread.join(timeout=1.5)
         self._async_thread = None
         self._async_loop = None
 
@@ -262,9 +262,18 @@ class TranslationPipeline:
                 time.sleep(0.05)
                 continue
 
+            segments: list[np.ndarray] = []
             try:
-                chunk = self._audio_queue.get(timeout=0.1)
-                segments = self._vad.accept_waveform(chunk)
+                first_chunk = self._audio_queue.get(timeout=0.1)
+                # Batch-drain ALL queued chunks before running any ASR so VAD never falls behind real time!
+                chunks = [first_chunk]
+                while True:
+                    try:
+                        chunks.append(self._audio_queue.get_nowait())
+                    except queue.Empty:
+                        break
+                merged = chunks[0] if len(chunks) == 1 else np.concatenate(chunks)
+                segments = self._vad.accept_waveform(merged)
             except queue.Empty:
                 # Windows WASAPI loopback pauses callbacks when playback goes silent.
                 # Inject synthetic 100ms silence frames while speech is open so VAD can finalize cleanly.
@@ -284,12 +293,22 @@ class TranslationPipeline:
                 last_interim_ts = time.monotonic()
                 continue
 
-            # Periodic interim transcription while user is mid-sentence
+            # In target-only mode (bilingual=False), skip interim source-text ASR so GPU/CPU
+            # stays 100% free for instant finalized translation with zero queueing delay.
+            if not self._config.overlay.bilingual:
+                continue
+
+            # Periodic interim transcription only when queue is caught up
             now = time.monotonic()
-            interval = max(0.3, float(self._config.asr.interim_interval_sec))
-            if self._vad.is_speech_active() and (now - last_interim_ts >= interval):
+            min_interval = 1.2 if self._config.asr.provider == "faster_whisper" else 0.4
+            interval = max(min_interval, float(self._config.asr.interim_interval_sec))
+            if (
+                self._audio_queue.empty()
+                and self._vad.is_speech_active()
+                and (now - last_interim_ts >= interval)
+            ):
                 active = self._vad.get_active_speech()
-                if active.size >= 6400:  # >= 0.4s of audio
+                if active.size >= 8000:  # >= 0.5s of audio
                     last_interim_ts = now
                     try:
                         res = self._asr.transcribe(
@@ -303,16 +322,12 @@ class TranslationPipeline:
                     except Exception:
                         logger.debug("Interim ASR error", exc_info=True)
 
-        # Flush any remaining buffered utterance on clean stop
-        try:
-            for seg in self._vad.flush():
-                self._handle_final_segment(seg)
-        except Exception:
-            logger.debug("Flush VAD error on stop", exc_info=True)
+        # Do not run extra ASR/translation work when shutting down — exit immediately.
 
     def _handle_final_segment(self, seg_16k: np.ndarray) -> None:
         if seg_16k.size < 3200:  # < 200ms
             return
+        t0 = time.monotonic()
         try:
             res = self._asr.transcribe(
                 seg_16k,
@@ -323,6 +338,7 @@ class TranslationPipeline:
             logger.warning("Final ASR failed: %s", exc)
             self._cb.on_status_changed("error", f"本地识别异常：{exc}")
             return
+        asr_sec = time.monotonic() - t0
 
         if not res.text:
             return
@@ -350,12 +366,13 @@ class TranslationPipeline:
         self._cb.on_utterance_finalized(record)
 
         if skip:
+            logger.info("[perf] uid=%d seg=%.2fs asr=%.2fs skipped(same_lang)", uid, duration_sec, asr_sec)
             return
 
         loop = self._async_loop
         if loop is not None and loop.is_running():
             asyncio.run_coroutine_threadsafe(
-                self._translate_utterance(uid, res.text, src_lang, target_lang),
+                self._translate_utterance(uid, res.text, src_lang, target_lang, duration_sec, asr_sec),
                 loop,
             )
 
@@ -365,6 +382,8 @@ class TranslationPipeline:
         source_text: str,
         source_lang: str,
         target_lang: str,
+        duration_sec: float = 0.0,
+        asr_sec: float = 0.0,
     ) -> None:
         sem = self._semaphore
         if sem is None:
@@ -375,6 +394,8 @@ class TranslationPipeline:
                 ctx_snapshot = list(self._context)
 
             chunks: list[str] = []
+            t_req = time.monotonic()
+            ttft_sec: float | None = None
             try:
                 async for delta in self._translator.stream_translate(
                     text=source_text,
@@ -382,10 +403,22 @@ class TranslationPipeline:
                     target_lang=target_lang,
                     context=ctx_snapshot,
                 ):
+                    if ttft_sec is None:
+                        ttft_sec = time.monotonic() - t_req
                     chunks.append(delta)
                     self._cb.on_translation_delta(utterance_id, delta)
 
                 full_text = "".join(chunks).strip()
+                tr_sec = time.monotonic() - t_req
+                logger.info(
+                    "[perf] uid=%d seg=%.2fs asr=%.2fs ttft=%.2fs translate=%.2fs e2e=%.2fs",
+                    utterance_id,
+                    duration_sec,
+                    asr_sec,
+                    ttft_sec or tr_sec,
+                    tr_sec,
+                    asr_sec + (ttft_sec or tr_sec),
+                )
                 self._cb.on_translation_finished(utterance_id, full_text)
                 if full_text:
                     with self._context_lock:

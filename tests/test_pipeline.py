@@ -223,3 +223,34 @@ def test_pipeline_silence_injection_interim_and_context_window() -> None:
     assert len(translator.received_contexts[1]) == 1
     assert translator.received_contexts[1][0].source_text == "Good morning everyone."
     assert translator.received_contexts[1][0].translated_text == "[zh-CN] 译:Good morning everyone."
+
+
+def test_target_only_mode_skips_interim_asr() -> None:
+    cfg = AppConfig()
+    cfg.overlay.bilingual = False
+    cfg.asr.interim_interval_sec = 0.3
+
+    audio = _FakeAudioSource()
+    vad = _FakeVAD()
+    interim_calls: list[bool] = []
+
+    class _CountingASR(_FakeASR):
+        def transcribe(self, audio_16k: np.ndarray, language: str = "auto", is_final: bool = True) -> ASRResult:
+            if not is_final:
+                interim_calls.append(True)
+            return super().transcribe(audio_16k, language=language, is_final=is_final)
+
+    asr = _CountingASR([ASRResult(text="Hello.", detected_lang="en", is_final=True)])
+    translator = _FakeTranslator()
+    done = threading.Event()
+    callbacks = PipelineCallbacks(on_translation_finished=lambda _u, _f: done.set())
+
+    pipeline = TranslationPipeline(cfg, audio, vad, asr, translator, callbacks)
+    pipeline.start()
+    try:
+        audio.push(np.full(8000, 0.25, dtype=np.float32))
+        assert done.wait(timeout=3.0)
+    finally:
+        pipeline.stop()
+
+    assert interim_calls == []

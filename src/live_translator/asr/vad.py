@@ -34,14 +34,15 @@ class SileroVAD(VADEngine):
             raise RuntimeError("未安装 sherpa-onnx，请先运行 `uv sync`。") from exc
 
         self._sample_rate = int(sample_rate)
-        self._max_active_samples = int(max(1.0, max_speech_duration) * self._sample_rate)
+        self._max_speech_duration = max(1.0, float(max_speech_duration))
+        self._max_active_samples = int(self._max_speech_duration * self._sample_rate)
 
         config = sherpa_onnx.VadModelConfig()
         config.silero_vad.model = str(self._model_path)
         config.silero_vad.threshold = float(threshold)
         config.silero_vad.min_silence_duration = float(min_silence_duration)
         config.silero_vad.min_speech_duration = float(min_speech_duration)
-        config.silero_vad.max_speech_duration = float(max_speech_duration)
+        config.silero_vad.max_speech_duration = self._max_speech_duration
         config.sample_rate = self._sample_rate
         config.num_threads = max(1, int(num_threads))
 
@@ -49,7 +50,7 @@ class SileroVAD(VADEngine):
         self._vad: Any = sherpa_onnx.VoiceActivityDetector(config, buffer_size_in_seconds=30.0)
 
         self._pending = np.empty(0, dtype=np.float32)
-        self._preroll: deque[np.ndarray] = deque(maxlen=8)  # ~256ms pre-roll (8 * 32ms)
+        self._preroll: deque[np.ndarray] = deque(maxlen=6)  # ~192ms pre-roll (6 * 32ms)
         self._active_chunks: list[np.ndarray] = []
         self._active_len = 0
         self._was_speech = False
@@ -89,22 +90,46 @@ class SileroVAD(VADEngine):
 
             self._was_speech = is_speech
 
+            emitted = False
             while not self._vad.empty():
                 seg = np.asarray(self._vad.front.samples, dtype=np.float32)
                 self._vad.pop()
                 if seg.size > 0:
                     completed.append(seg)
+                    emitted = True
                 self._clear_active()
+
+            # Hard cap safeguard: if continuous speech exceeds max_speech_duration without
+            # sherpa-onnx emitting a segment, cut cleanly at the lowest-energy frame in the tail.
+            if not emitted and is_speech and self._active_len >= self._max_active_samples:
+                seg = self._force_cut_active()
+                if seg.size > 0:
+                    completed.append(seg)
+                self._vad.reset()
+                self._was_speech = False
 
         self._pending = buf[offset:].copy() if offset < buf.size else np.empty(0, dtype=np.float32)
         return completed
 
+    def _force_cut_active(self) -> np.ndarray:
+        """Cut active speech at the quietest frame in the last ~250ms and keep remainder as pre-roll."""
+        if not self._active_chunks:
+            return np.empty(0, dtype=np.float32)
+        tail_frames = min(8, max(1, len(self._active_chunks) // 4))
+        search_start = len(self._active_chunks) - tail_frames
+        energies = [
+            float(np.mean(c * c)) for c in self._active_chunks[search_start:]
+        ]
+        cut_idx = search_start + int(np.argmin(energies)) + 1
+        head = self._active_chunks[:cut_idx]
+        remainder = self._active_chunks[cut_idx:]
+        self._active_chunks = list(remainder)
+        self._active_len = sum(c.size for c in self._active_chunks)
+        return np.concatenate(head) if head else np.empty(0, dtype=np.float32)
+
     def _append_active(self, frame: np.ndarray) -> None:
         self._active_chunks.append(frame.copy())
         self._active_len += frame.size
-        while self._active_len > self._max_active_samples and len(self._active_chunks) > 1:
-            dropped = self._active_chunks.pop(0)
-            self._active_len -= dropped.size
 
     def _clear_active(self) -> None:
         self._active_chunks.clear()

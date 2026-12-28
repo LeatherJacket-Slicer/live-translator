@@ -174,9 +174,16 @@ def _win32_known_folder(csidl: int) -> Path:
     return Path(buf.value)
 
 
-def _refresh_explorer_icons() -> None:
+def _refresh_explorer_icons(paths: list[Path] | None = None) -> None:
     try:
+        for p in paths or []:
+            ctypes.windll.shell32.SHChangeNotify(0x00002000, 0x0005, str(p), None)
         ctypes.windll.shell32.SHChangeNotify(0x08000000, 0x0000, None, None)
+        subprocess.run(
+            ["ie4uinit.exe", "-show"],
+            capture_output=True,
+            timeout=5,
+        )
     except Exception:
         pass
 
@@ -227,7 +234,7 @@ $shortcut.Save()
         except Exception as exc:
             failed.append((name, str(exc)))
 
-    _refresh_explorer_icons()
+    _refresh_explorer_icons([p for _, p in created])
     return created, failed
 
 

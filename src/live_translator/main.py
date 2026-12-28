@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import logging
+import os
 import signal
 import sys
+import threading
 
 from PySide6.QtCore import QObject, QThread, QTimer, Signal
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
@@ -449,8 +451,10 @@ class AppController(QObject):
 
     def _on_quick_bilingual(self, bilingual: bool) -> None:
         self._config.overlay.bilingual = bilingual
-        self._store.save(self._config)
+        self._save_config_safe()
         self._overlay.apply_overlay_config(self._config.overlay)
+        if self._pipeline is not None:
+            self._pipeline.update_config(self._config)
 
     def _on_overlay_geometry(self, x: int, y: int, w: int, h: int) -> None:
         self._config.overlay.x = x
@@ -508,18 +512,36 @@ class AppController(QObject):
         if self._shutting_down:
             return
         self._shutting_down = True
-        self._hotkeys.unregister_all()
-        if self._pipeline is not None:
-            self._pipeline.stop()
-            self._pipeline = None
+        logger.info("Shutting down Live Translator...")
+
+        # Hide visual UI immediately so close feels instantaneous
+        self._tray.hide()
+        self._overlay.force_close()
         if self._history_dialog is not None:
             self._history_dialog.close()
             self._history_dialog = None
+
+        # Safety watchdog: guarantee process exits cleanly even if CUDA/PortAudio C++
+        # destructors hang during Windows interpreter teardown.
+        watchdog = threading.Timer(2.0, lambda: os._exit(0))
+        watchdog.daemon = True
+        watchdog.start()
+
+        self._hotkeys.unregister_all()
+        if self._start_worker is not None and self._start_worker.isRunning():
+            self._start_worker.wait(1000)
+        if self._pipeline is not None:
+            self._pipeline.stop()
+            self._pipeline = None
         if self._ipc_server is not None:
             self._ipc_server.close()
             QLocalServer.removeServer(_SINGLE_INSTANCE_KEY)
-        self._tray.hide()
-        self._overlay.force_close()
+
+        for handler in logging.getLogger().handlers:
+            try:
+                handler.flush()
+            except Exception:
+                pass
         self._app.quit()
 
 
@@ -573,7 +595,13 @@ def main() -> int:
     def _on_ipc_connection() -> None:
         conn = ipc_server.nextPendingConnection()
         if conn is not None:
-            conn.readyRead.connect(lambda: (conn.readAll(), controller.show_overlay()))
+            def _handle_ipc() -> None:
+                data = bytes(conn.readAll()).strip().upper()
+                if data == b"QUIT":
+                    controller.shutdown()
+                else:
+                    controller.show_overlay()
+            conn.readyRead.connect(_handle_ipc)
 
     ipc_server.newConnection.connect(_on_ipc_connection)
 
