@@ -1,4 +1,4 @@
-"""Generate standard Windows 32-bit DIB/PNG .ico icon and create shortcuts (no taskbar pin, no autostart)."""
+"""Generate standard Windows 32-bit DIB/PNG .ico icon and signed pythonw shortcut (no taskbar pin, no autostart)."""
 
 from __future__ import annotations
 
@@ -12,17 +12,50 @@ import sys
 from pathlib import Path
 
 from PySide6.QtCore import QBuffer, QIODevice, Qt
-from PySide6.QtGui import QColor, QFont, QGuiApplication, QImage, QLinearGradient, QPainter
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QFontDatabase,
+    QGuiApplication,
+    QImage,
+    QLinearGradient,
+    QPainter,
+    QPen,
+)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 ASSETS_DIR = PROJECT_ROOT / "assets"
-ICON_PATH = ASSETS_DIR / "live_translator.ico"
-GUI_EXE = PROJECT_ROOT / ".venv" / "Scripts" / "live-translator-gui.exe"
+ICON_PATH = ASSETS_DIR / "app_icon.ico"
+PYTHONW_EXE = PROJECT_ROOT / ".venv" / "Scripts" / "pythonw.exe"
+
+_FONT_FAMILY: str | None = None
+
+
+def _resolve_cjk_font_family() -> str:
+    global _FONT_FAMILY
+    if _FONT_FAMILY is not None:
+        return _FONT_FAMILY
+
+    font_candidates = [
+        Path(r"C:\Windows\Fonts\msyhbd.ttc"),
+        Path(r"C:\Windows\Fonts\msyh.ttc"),
+        Path(r"C:\Windows\Fonts\simhei.ttf"),
+    ]
+    for fp in font_candidates:
+        if fp.is_file():
+            font_id = QFontDatabase.addApplicationFont(str(fp))
+            if font_id >= 0:
+                families = QFontDatabase.applicationFontFamilies(font_id)
+                if families:
+                    _FONT_FAMILY = families[0]
+                    return _FONT_FAMILY
+    _FONT_FAMILY = "Microsoft YaHei UI"
+    return _FONT_FAMILY
 
 
 def _render_icon_image(size: int) -> QImage:
-    """Render a crisp gradient rounded-square icon using QImage software rasterizer."""
+    """Render a crisp gradient rounded-square icon with loaded Windows CJK font."""
     image = QImage(size, size, QImage.Format.Format_ARGB32)
     image.fill(Qt.GlobalColor.transparent)
 
@@ -39,8 +72,19 @@ def _render_icon_image(size: int) -> QImage:
     painter.setPen(Qt.PenStyle.NoPen)
     painter.drawRoundedRect(margin, margin, size - 2 * margin, size - 2 * margin, radius, radius)
 
+    # Subtle inner top highlight ring
+    if size >= 32:
+        pen = QPen(QColor(255, 255, 255, 55), max(1.0, size * 0.02))
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        inset = margin + max(1, round(size * 0.02))
+        painter.drawRoundedRect(
+            inset, inset, size - 2 * inset, size - 2 * inset, max(2, radius - 1), max(2, radius - 1)
+        )
+
     painter.setPen(QColor("#FFFFFF"))
-    font = QFont("Microsoft YaHei UI")
+    family = _resolve_cjk_font_family()
+    font = QFont(family)
     font.setPixelSize(max(9, round(size * 0.56)))
     font.setWeight(QFont.Weight.Bold)
     painter.setFont(font)
@@ -57,20 +101,17 @@ def _encode_dib_frame(image: QImage) -> bytes:
     bpl = argb.bytesPerLine()
     raw = bytes(argb.constBits())
 
-    # On little-endian x86/x64, Format_ARGB32 pixels are stored in memory as B, G, R, A.
-    # Windows ICO DIB requires bottom-up row order.
     xor_rows = bytearray()
     row_bytes = w * 4
     for y in range(h - 1, -1, -1):
         start = y * bpl
         xor_rows.extend(raw[start : start + row_bytes])
 
-    # 1-bit AND mask (rows padded to 4-byte boundary; 0 = use 32-bit alpha channel)
     and_row_bytes = ((w + 31) // 32) * 4
     and_mask = bytes(and_row_bytes * h)
 
     bmp_header = struct.pack(
-        "<IIIHHIIIIII",
+        "<IiiHHIIiiII",
         40,  # biSize
         w,  # biWidth
         h * 2,  # biHeight (XOR + AND)
@@ -135,7 +176,6 @@ def _win32_known_folder(csidl: int) -> Path:
 
 def _refresh_explorer_icons() -> None:
     try:
-        # SHCNE_ASSOCCHANGED = 0x08000000, SHCNF_IDLIST = 0x0000
         ctypes.windll.shell32.SHChangeNotify(0x08000000, 0x0000, None, None)
     except Exception:
         pass
@@ -144,19 +184,21 @@ def _refresh_explorer_icons() -> None:
 def create_windows_shortcuts() -> tuple[list[tuple[str, Path]], list[tuple[str, str]]]:
     if sys.platform != "win32":
         raise RuntimeError("Windows shortcuts can only be created on Windows.")
-    if not GUI_EXE.is_file():
+    if not PYTHONW_EXE.is_file():
         raise FileNotFoundError(
-            f"找不到 GUI 启动器 {GUI_EXE}，请先运行 `uv sync` 生成入口。"
+            f"找不到已签名的 pythonw.exe：{PYTHONW_EXE}，请先运行 `uv sync`。"
         )
 
     icon = generate_ico(ICON_PATH)
     project_lnk = PROJECT_ROOT / "Live Translator.lnk"
 
+    # Target the officially PSF-signed pythonw.exe directly to avoid Windows unsigned-exe warnings
     ps_script = f"""
 $ErrorActionPreference = 'Stop'
 $shell = New-Object -ComObject WScript.Shell
 $shortcut = $shell.CreateShortcut('{_ps_escape(str(project_lnk))}')
-$shortcut.TargetPath = '{_ps_escape(str(GUI_EXE))}'
+$shortcut.TargetPath = '{_ps_escape(str(PYTHONW_EXE))}'
+$shortcut.Arguments = '-m live_translator.main'
 $shortcut.WorkingDirectory = '{_ps_escape(str(PROJECT_ROOT))}'
 $shortcut.IconLocation = '{_ps_escape(str(icon))},0'
 $shortcut.Description = 'Live Translator - Windows Real-Time Audio Translator'

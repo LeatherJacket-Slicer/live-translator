@@ -66,6 +66,8 @@ class AppController(QObject):
         self._shutting_down = False
         self._store = ConfigStore()
         self._config: AppConfig = self._store.load()
+        # Never boot locked in click-through mode; click-through is per-session only
+        self._config.overlay.click_through = False
         self._history = TranscriptHistory()
         self._audio_source = WasapiLoopbackSource()
         self._bridge = QtPipelineBridge(self)
@@ -145,7 +147,12 @@ class AppController(QObject):
 
     def _save_config_safe(self) -> bool:
         try:
-            self._store.save(self._config)
+            saved_click_through = self._config.overlay.click_through
+            self._config.overlay.click_through = False
+            try:
+                self._store.save(self._config)
+            finally:
+                self._config.overlay.click_through = saved_click_through
             logger.info("Configuration saved to %s", self._store.path)
             return True
         except Exception as exc:
@@ -251,7 +258,6 @@ class AppController(QObject):
 
     def set_click_through(self, enabled: bool) -> None:
         self._config.overlay.click_through = enabled
-        self._store.save(self._config)
         self._overlay.set_click_through(enabled, self._config.hotkeys.toggle_click_through)
         self._sync_tray_labels()
 
